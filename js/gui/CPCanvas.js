@@ -1253,6 +1253,11 @@ export default function CPCanvas(controller) {
             pressed = false,
             pressIsDrag = false,
             pressStart = null,
+            /**
+             * How many points the shape had before the current press (to take back the press's points if it turns out
+             * to be the start of a two-finger gesture)
+             */
+            pointsBeforePress = 0,
             lastScreenPoint = null,
             selectingButton = -1,
 
@@ -1367,7 +1372,7 @@ export default function CPCanvas(controller) {
 
             reset();
 
-            artwork.lassoSelection(shape, selectMode, options.feather, options.lassoAntialias);
+            artwork.lassoSelection(shape, selectMode, options.feather, options.antialias);
 
             that.repaintAll();
         }
@@ -1383,6 +1388,8 @@ export default function CPCanvas(controller) {
             if (pressed || button != BUTTON_PRIMARY || key.isPressed("space")) {
                 return false;
             }
+
+            pointsBeforePress = active ? points.length : 0;
 
             if (!active) {
                 selectMode = getSelectionModeForEvent(e);
@@ -1476,6 +1483,23 @@ export default function CPCanvas(controller) {
             }
         };
 
+        this.mouseCancel = function(e, button, keep) {
+            if (pressed && !keep && button == selectingButton) {
+                // Take back what this press added (a shape it began is dropped)
+                if (pointsBeforePress === 0) {
+                    cancel();
+                } else {
+                    points.length = pointsBeforePress;
+                    pressed = false;
+                    selectingButton = -1;
+                    this.capture = false;
+                    that.repaintAll();
+                }
+                return true;
+            }
+            return this.mouseUp(e, button, 0.0);
+        };
+
         this.paint = function() {
             if (!active || points.length === 0) {
                 return;
@@ -1532,23 +1556,68 @@ export default function CPCanvas(controller) {
      * Click to select the region of similar color around the clicked point.
      */
     function CPMagicWandMode() {
+        let
+            /**
+             * Where a touch pressed and its selection mode, to select when it's lifted (so that a touch that turns
+             * into a two-finger gesture selects nothing)
+             */
+            pending = null;
+
+        function select(pf, mode) {
+            let
+                options = controller.getSelectionOptions();
+
+            if (artwork.isPointWithin(pf.x, pf.y)) {
+                artwork.magicWandSelection(pf.x, pf.y, mode, options);
+            } else if (mode === CPArtwork.SELECTION_MODE_REPLACE) {
+                // Clicking outside the document deselects
+                artwork.deselectAll();
+            }
+
+            that.repaintAll();
+        }
+
         this.mouseDown = function(e, button, pressure) {
             if (button == BUTTON_PRIMARY && !key.isPressed("space")) {
                 let
-                    pf = coordToDocument({x: mouseX, y: mouseY}),
-                    options = controller.getSelectionOptions();
+                    pf = coordToDocument({x: mouseX, y: mouseY});
 
-                if (artwork.isPointWithin(pf.x, pf.y)) {
-                    artwork.magicWandSelection(pf.x, pf.y, getSelectionModeForEvent(e), options);
-                } else if (getSelectionModeForEvent(e) === CPArtwork.SELECTION_MODE_REPLACE) {
-                    // Clicking outside the document deselects
-                    artwork.deselectAll();
+                if (e.pointerType === "touch") {
+                    pending = {pf: pf, mode: getSelectionModeForEvent(e)};
+                    this.capture = true;
+                } else {
+                    select(pf, getSelectionModeForEvent(e));
                 }
-
-                that.repaintAll();
 
                 return true;
             }
+        };
+
+        this.mouseUp = function(e, button, pressure) {
+            if (pending && button == BUTTON_PRIMARY) {
+                let
+                    press = pending;
+
+                pending = null;
+                this.capture = false;
+                select(press.pf, press.mode);
+
+                return true;
+            }
+        };
+
+        this.mouseCancel = function(e, button, keep) {
+            if (pending) {
+                // A press that ends in a gesture never selects, however long it was
+                pending = null;
+                this.capture = false;
+                return true;
+            }
+        };
+
+        this.leave = function() {
+            CPMode.prototype.leave.call(this);
+            pending = null;
         };
 
         this.enter = function() {
