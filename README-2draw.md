@@ -2,6 +2,8 @@
 
 This branch (`2draw`) is a fork of [ChickenPaint](https://github.com/thenickdude/chickenpaint) by Nicholas Sherlock
 (GPL-3.0-or-later, see `LICENSE`), used as the ChickenPaint applet on [2draw.net](https://2draw.net/).
+It is based on ChickenPaint 2.1 (with non-rectangular selections: lasso, magic wand, feathering, selection modes and
+select invert).
 
 ## Build
 
@@ -35,4 +37,10 @@ icon SVGs change (or use `chickenpaint.Dockerfile`).
   `getDeviceCopy()` (the layers as a .chi, taken without yielding, plus
   the recording so far and the rotation), the `unsavedWarning: false` option (the page warns itself) and `onSent`
   (awaited, two seconds at most, before going on to `postUrl`).
+- The recording covers ChickenPaint 2.1's selection tools (format version 2, see `docs/recording-format.md`). Recordings
+  made before replay as they were made: their sessions' engine revision (below 2) turns on the old selection behaviour
+  (`CPArtwork.setLegacySelections()`: brush strokes and flood fills ignore the selection, and every rectangle selection
+  is an undo step). Upstream's integer blending kernels give the same pixels as before, including our routines for
+  partly transparent composites (`test/CPBlendNew.js` checks a generator change against the previous one).
+- On touch, the lasso and magic wand let a press that turns into a two-finger gesture go, like the other tools.
 - `scripts/build-2draw.mjs` and this file.
