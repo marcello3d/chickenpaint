@@ -32,8 +32,8 @@ import CPRect from "../util/CPRect.js";
 import {decodePNG} from "../util/CPPNG.js";
 import {
     OP, TOOL_COLOR, TOOL_SAMPLE_ALL_LAYERS, BRUSH_FIELDS, COORD_SCALE,
-    START_BLANK, START_CONTINUE, START_CONTINUE_FLAT, START_REFERENCE, START_SNAPSHOT, SOURCE_CHI, SELECTION_MASK,
-    parseRecording, inflateEvents, decodeEventTimes, decodeEvents, decodeSnapshot, layerBitmaps, buildLayersFromTable, applyLayerTableEntry,
+    START_BLANK, START_CONTINUE, START_CONTINUE_FLAT, START_REFERENCE, START_SNAPSHOT, SOURCE_CHI, SELECTION_NONE, SELECTION_MASK,
+    parseRecording, opcodeVersion, inflateEvents, decodeEventTimes, decodeEvents, decodeSnapshot, layerBitmaps, buildLayersFromTable, applyLayerTableEntry,
     layerTableMatches, layerList, forEachLayer, hashLayers, hashComposite, rotateRGBA, getLayerTable
 } from "./CPRecordingFormat.js";
 
@@ -48,10 +48,18 @@ function toCPRect(rect) {
  * @param {RecordedSelection} selection - As decodeEvents() gives it
  * @returns {CPSelectionState} For CPArtwork.setSelectionState()
  */
-function selectionStateOf(selection) {
+function selectionStateOf(selection, artwork) {
     let
         rect = toCPRect(selection.rect),
         mask = null;
+
+    // A recording is untrusted input: the selection must lie on the canvas (the editor only records ones that do)
+    if (![rect.left, rect.top, rect.right, rect.bottom].every(Number.isInteger)
+            || rect.left < 0 || rect.top < 0 || rect.right > artwork.width || rect.bottom > artwork.height
+            || rect.left > rect.right || rect.top > rect.bottom
+            || (selection.kind === SELECTION_NONE && !rect.isEmpty())) {
+        throw new Error("Bad selection");
+    }
 
     if (selection.kind === SELECTION_MASK) {
         let
@@ -390,6 +398,15 @@ export default function CPRecordingPlayer(bytes, options) {
         if (!segment.events) {
             try {
                 segment.events = decodeEvents(segment.payload, segment.inflated);
+
+                let
+                    eventsVersion = segment.session.start.eventsVersion || 1;
+
+                for (let event of segment.events) {
+                    if (opcodeVersion(event.op) > eventsVersion) {
+                        throw new Error("Opcode " + event.op + " needs a newer format than its session declares");
+                    }
+                }
             } catch (e) {
                 // Replay what we can (nothing, for these events), and show the saved drawing at the end
                 reportDrift({session: segment.session.start.index, time: stepTimes[segment.first], at: "event", error: e});
@@ -730,7 +747,7 @@ export default function CPRecordingPlayer(bytes, options) {
                 artwork._setSelectionRect(toCPRect(event.rect));
                 break;
             case OP.SET_SELECTION_STATE:
-                artwork.setSelectionState(selectionStateOf(event.selection));
+                artwork.setSelectionState(selectionStateOf(event.selection, artwork));
                 break;
             case OP.SELECT:
                 artwork.rectangleSelection(toCPRect(event.rect), event.mode, event.feather);
@@ -781,7 +798,7 @@ export default function CPRecordingPlayer(bytes, options) {
                         image: change.image ? decodeColorPNG(change.image) : null,
                         mask: change.mask ? decodeGreyPNG(change.mask) : null
                     })),
-                    event.op === OP.TRANSFORM ? toCPRect(event.selection) : selectionStateOf(event.selection),
+                    event.op === OP.TRANSFORM ? toCPRect(event.selection) : selectionStateOf(event.selection, artwork),
                     layer(event.layer),
                     event.mask,
                     !!event.amend

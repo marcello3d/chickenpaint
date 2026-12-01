@@ -866,6 +866,29 @@ function rewriteChunks(bytes, replace) {
 	return out.toBytes();
 }
 
+function withEventsVersion(bytes, version) {
+	let
+		r = new ByteReader(bytes),
+		out = new ByteWriter(bytes.length + 64);
+
+	out.bytes(bytes.subarray(0, 8));
+	r.pos = 8;
+	while (r.remaining > 0) {
+		let
+			length = r.u32(),
+			type = String.fromCharCode(...r.bytes(4)),
+			payload = r.bytes(length);
+
+		r.u32();
+		if (type === "SESS") {
+			assert.strictEqual(payload[payload.length - 1], FORMAT_VERSION);
+			payload = Uint8Array.of(...payload.subarray(0, payload.length - 1), version);
+		}
+		writeChunk(out, type, payload);
+	}
+	return out.toBytes();
+}
+
 function withEngineRevision(bytes, revision) {
 	let
 		r = new ByteReader(bytes),
@@ -884,9 +907,9 @@ function withEngineRevision(bytes, revision) {
 			// The revision and the events version are the last fields, one-byte varints
 			assert.strictEqual(payload[payload.length - 2], ENGINE_REVISION);
 			assert.strictEqual(payload[payload.length - 1], FORMAT_VERSION);
-			// Revision 0 is a recording from before both fields (which can't use the newer events either)
-			payload = revision === 0 ? payload.subarray(0, payload.length - 2)
-				: Uint8Array.of(...payload.subarray(0, payload.length - 2), revision, payload[payload.length - 1]);
+			// Keeps the events version: a session from before the revision field couldn't hold these events, and the
+			// player refuses opcodes newer than the session declares
+			payload = Uint8Array.of(...payload.subarray(0, payload.length - 2), revision, payload[payload.length - 1]);
 		}
 		writeChunk(out, type, payload);
 	}
@@ -1072,6 +1095,35 @@ describe("CPRecorder and CPRecordingPlayer", function() {
 			assertSameUndoHistory(asRecorded.artwork, artwork, "legacy " + legacy);
 			assert(misread.drift.length > 0, "legacy " + legacy + " replayed with the other behaviour");
 		}
+	});
+
+	it("should refuse a recorded selection that isn't on the canvas", async function() {
+		// A recording is untrusted input: an unclipped selection rect would make later selection math walk (or
+		// allocate) the whole rect
+		let
+			artwork = newBlankArtwork(32, 24),
+			recorder = new CPRecorder(artwork, {clock: makeClock()});
+
+		// (no selection math after it here: the editor itself would choke on it)
+		artwork.setSelectionState({kind: 1, rect: new CPRect(0, 0, 1000000000, 1000000000), mask: null});
+
+		let
+			player = await replay(recorder.getRecording());
+
+		assert(player.drift.some(d => d.error && /Bad selection/.test(d.error.message)), JSON.stringify(player.drift));
+	});
+
+	it("should refuse events newer than their session's format version", async function() {
+		let
+			artwork = newBlankArtwork(32, 24),
+			recorder = new CPRecorder(artwork, {clock: makeClock()});
+
+		artwork.rectangleSelection(new CPRect(2, 2, 10, 10));
+
+		let
+			player = await replay(withEventsVersion(recorder.getRecording(), 1));
+
+		assert(player.drift.some(d => d.error && /newer format/.test(d.error.message)), JSON.stringify(player.drift));
 	});
 
 	it("should replay a free transform that was resumed and finished again as one undo step", async function() {
