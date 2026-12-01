@@ -29,7 +29,7 @@ export function generatedBlendFunctionNames(CPBlendModule) {
 		// Only the names BlendGenerator.js emits. CPBlendAdditional.js adds hand-written helpers like fuseImageOntoImage
 		// and normalFuseImageOntoImageAtPosition to CPBlend, which must not match.
 		.filter(name => typeof CPBlendModule[name] === "function"
-			&& /Onto(Opaque|Transparent)?FusionWith|^upgradeMultiplyOf|^_\w+AtPosition$/.test(name))
+			&& /Onto(Opaque|Transparent|Mixed)?FusionWith|^upgradeMultiplyOf|^_\w+AtPosition$/.test(name))
 		.sort();
 }
 

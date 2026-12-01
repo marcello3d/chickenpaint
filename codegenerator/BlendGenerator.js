@@ -1280,8 +1280,7 @@ function makeMixedBlendOperation(functionName, operation, variant) {
 			h: "srcRect.getHeight() | 0",
 			w: "srcRect.getWidth() | 0",
 			yStride: "((layer.width - w) * BYTES_PER_PIXEL) | 0",
-			pixIndex: "layer.offsetOfPixel(srcRect.left, srcRect.top) | 0",
-			fusionData: "fusion.data"
+			pixIndex: "layer.offsetOfPixel(srcRect.left, srcRect.top) | 0"
 		},
 		innerVars = {
 			alpha1: getLayerAlphaExpressionForVariant("layer.data[pixIndex + ALPHA_BYTE_OFFSET]", operation, variant),
@@ -1335,19 +1334,27 @@ function makeMixedBlendOperation(functionName, operation, variant) {
 		xIncrements.push("maskIndex++");
 	}
 
-	return `
+	// Truncating every increment to int32 means V8 doesn't need to check them for overflow (as makeBlendOperation)
+	const truncate = inc => inc
+		.replace(/^(\w+)\+\+$/, "$1 = ($1 + 1) | 0")
+		.replace(/^(\w+) \+= (\w+)$/, "$1 = ($1 + $2) | 0");
+
+	yIncrements = yIncrements.map(truncate);
+	xIncrements = xIncrements.map(truncate);
+
+	return makeInt32Kernel(`
 ${docCommentForVariant(operation, Object.assign({}, variant, {fusionHasTransparency: true}), parameters).replace("Fusion can contain transparent pixels.", "Fusion can contain transparent pixels (each pixel is blended as by the opaque or the transparent fusion routine,\n * according to its alpha).")}
 CPBlend.${functionName} = function(${parameters.map(p => p.name).join(", ")}) {
 	let
 		${tabIndentLines(presentVarList(outerVars), 2)};
-
+		
 	for (let y = 0 ; y < h; ${yIncrements.join(", ")}) {
 		for (let x = 0; x < w; ${xIncrements.join(", ")}) {
 			let
 				${tabIndentLines(presentVarList(innerVars), 4)};
 
 			if (alpha1) {
-				alpha2 = fusionData[pixIndex + ALPHA_BYTE_OFFSET];
+				alpha2 = fusion.data[pixIndex + ALPHA_BYTE_OFFSET];
 				if (alpha2 == 255) {
 ${tabIndentLines(opaqueKernel, 5, true)}
 				} else {
@@ -1357,7 +1364,7 @@ ${tabIndentLines(transparentKernel, 5, true)}
 		}
 	}
 };
-`;
+`, variant, !!operation.resultsInByteRange);
 }
 
 function makeBlendOperations() {
