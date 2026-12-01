@@ -33,9 +33,14 @@ import "core-js/stable/string/ends-with.js";
 
 import $ from "jquery";
 
-import "bootstrap";
+import "bootstrap/js/dist/collapse.js";
+import "bootstrap/js/dist/dropdown.js";
+import "bootstrap/js/dist/modal.js";
+import "bootstrap/js/dist/popover.js";
 
 import "../lib/raf.js";
+import key from "../lib/keymaster.js";
+import {isKeyEventForModalDialog} from "./gui/CPModalDialog.js";
 
 import CPBrushInfo from "./engine/CPBrushInfo.js";
 import CPArtwork from "./engine/CPArtwork.js";
@@ -60,11 +65,10 @@ import CPSendDialog from "./gui/CPSendDialog.js";
 
 import {
     isCanvasInterpolationSupported, isEventSupported, isCanvasSupported, isFlexboxSupported,
-    isDocumentEventSupported
+    isDocumentEventSupported, isMathImulSupported
 } from "./util/CPPolyfill.js";
 import CPColor from "./util/CPColor.js";
 import CPWacomTablet from "./util/CPWacomTablet.js";
-import CPRect from "./util/CPRect.js";
 
 import EventEmitter from "wolfy87-eventemitter";
 import {currentLanguage, guessLanguage, setLanguage, _} from "./languages/lang.js";
@@ -79,7 +83,7 @@ require("pepjs"); // Needs to use require() instead of import so we can run code
 
 function checkBrowserSupport() {
     let
-        supportsAPIs = isCanvasSupported() && "Uint8Array" in window;
+        supportsAPIs = isCanvasSupported() && "Uint8Array" in window && isMathImulSupported();
 
     if (!supportsAPIs) {
         throw new ChickenPaint.UnsupportedBrowserException();
@@ -343,13 +347,6 @@ function createDrawingTools() {
  */
 
 /**
- * Creates an instance of the ChickenPaint drawing app with the specified options.
- *
- * @param {ChickenPaintOptions} options
- *
- * @throws ChickenPaint.UnsupportedBrowserException if the web browser does not support ChickenPaint
- */
-/**
  * @returns {function(function())} Runs the callback as a new task soon, letting the page handle input and paint in
  * between (a MessageChannel message: not clamped like nested setTimeouts, nor throttled in a hidden tab)
  */
@@ -376,6 +373,44 @@ function yielder() {
     };
 }
 
+/**
+ * Input types that don't accept typed text, so keyboard shortcuts should still work while they're focused.
+ */
+const NON_TEXT_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset", "color", "file", "image"]);
+
+/*
+ * Keymaster's default filter ignores keypresses whenever any <input> is focused, so focusing a checkbox in one of our
+ * palettes would disable all of our shortcuts (e.g. undo). Only ignore them for elements that accept typed input.
+ *
+ * Our shortcuts are for working on the image, so they're all disabled while a modal dialog is open (otherwise e.g. Tab
+ * would toggle the palettes instead of moving focus between the dialog's buttons).
+ */
+key.filter = function(event) {
+    const
+        target = event.target || event.srcElement;
+
+    if (isKeyEventForModalDialog(event)) {
+        return false;
+    }
+
+    switch (target.tagName) {
+        case "INPUT":
+            return NON_TEXT_INPUT_TYPES.has(target.type);
+        case "SELECT":
+        case "TEXTAREA":
+            return false;
+        default:
+            return !target.isContentEditable;
+    }
+};
+
+/**
+ * Creates an instance of the ChickenPaint drawing app with the specified options.
+ *
+ * @param {ChickenPaintOptions} options
+ *
+ * @throws ChickenPaint.UnsupportedBrowserException if the web browser does not support ChickenPaint
+ */
 export default function ChickenPaint(options) {
     guessLanguage();
 
@@ -418,6 +453,19 @@ export default function ChickenPaint(options) {
         curMode = ChickenPaint.M_DRAW,
         preTransformMode = curMode,
         curGradient = [0xFF000000, 0xFFFFFFFF],
+
+        /**
+         * Options for the selection tools (rectangle, lasso, magic wand).
+         *
+         * @type {{feather: number, tolerance: int, contiguous: boolean, sampleAllLayers: boolean, antialias: boolean}}
+         */
+        selectionOptions = {
+            feather: 0,
+            tolerance: 32,
+            contiguous: true,
+            sampleAllLayers: false,
+            antialias: true
+        },
 
         smallScreenMode = false,
         isFullScreen = false,
@@ -512,6 +560,8 @@ export default function ChickenPaint(options) {
             CPFloodFill:     new ModeChangeAction(ChickenPaint.M_FLOODFILL),
             CPGradientFill:  new ModeChangeAction(ChickenPaint.M_GRADIENTFILL),
             CPRectSelection: new ModeChangeAction(ChickenPaint.M_RECT_SELECTION),
+            CPLassoSelection: new ModeChangeAction(ChickenPaint.M_LASSO_SELECTION),
+            CPMagicWand:     new ModeChangeAction(ChickenPaint.M_MAGIC_WAND),
             CPMoveTool:      new ModeChangeAction(ChickenPaint.M_MOVE_TOOL),
             CPRotateCanvas:  new ModeChangeAction(ChickenPaint.M_ROTATE_CANVAS),
             CPPanCanvas:     new ModeChangeAction(ChickenPaint.M_PAN_CANVAS),
@@ -551,7 +601,15 @@ export default function ChickenPaint(options) {
             CPTransformReject: {
                 action: function () {
                     if (curMode == ChickenPaint.M_TRANSFORM) {
-                        that.artwork.transformAffineAbort();
+                        /*
+                         * Saving is blocked until the user leaves transform mode, so if the abort fails we must still
+                         * let them escape the mode, or they'd never be able to save their drawing.
+                         */
+                        try {
+                            that.artwork.transformAffineAbort();
+                        } catch (e) {
+                            console.error("Failed to abort transform", e);
+                        }
                         setMode(preTransformMode);
                     }
                 },
@@ -654,14 +712,21 @@ export default function ChickenPaint(options) {
             },
             CPSelectAll: {
                 action: function () {
-                    that.artwork.rectangleSelection(that.artwork.getBounds());
+                    that.artwork.selectAll();
                     canvas.repaintAll();
                 },
                 modifies: {document: true}
             },
             CPDeselectAll: {
                 action: function () {
-                    that.artwork.rectangleSelection(new CPRect(0, 0, 0, 0));
+                    that.artwork.deselectAll();
+                    canvas.repaintAll();
+                },
+                modifies: {document: true}
+            },
+            CPInvertSelection: {
+                action: function () {
+                    that.artwork.invertSelection();
                     canvas.repaintAll();
                 },
                 modifies: {document: true}
@@ -1120,6 +1185,29 @@ export default function ChickenPaint(options) {
 
     this.getCurGradient = function() {
         return curGradient.slice(0); // Clone
+    };
+
+    /**
+     * Update some of the options used by the selection tools.
+     *
+     * @param {Object} options
+     * @param {number} [options.feather] - Feather radius in pixels
+     * @param {int} [options.tolerance] - Magic wand color tolerance (0-255)
+     * @param {boolean} [options.contiguous] - Magic wand only selects contiguous pixels
+     * @param {boolean} [options.sampleAllLayers] - Magic wand samples the merged image instead of the current layer
+     * @param {boolean} [options.antialias] - Lasso and magic wand produce soft (antialiased) edges rather than hard ones
+     */
+    this.setSelectionOptions = function(options) {
+        Object.assign(selectionOptions, options);
+
+        this.emitEvent('selectionOptionsChange', [this.getSelectionOptions()]);
+    };
+
+    /**
+     * @returns {{feather: number, tolerance: int, contiguous: boolean, sampleAllLayers: boolean, antialias: boolean}}
+     */
+    this.getSelectionOptions = function() {
+        return Object.assign({}, selectionOptions);
     };
 
     this.setBrushSize = function(size) {
@@ -1760,6 +1848,8 @@ ChickenPaint.M_COLOR_PICKER = 5;
 ChickenPaint.M_GRADIENTFILL = 6;
 ChickenPaint.M_TRANSFORM = 7;
 ChickenPaint.M_PAN_CANVAS = 8;
+ChickenPaint.M_LASSO_SELECTION = 9;
+ChickenPaint.M_MAGIC_WAND = 10;
 
 //
 // Definition of all the standard tools available

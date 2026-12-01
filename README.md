@@ -24,12 +24,12 @@ You can color-in to create your own version of this drawing using ChickenPaint [
 - Layer groups
 
 ## Supported browsers
-ChickenPaint is supported in IE10 and 11, Edge, Chrome, Safari, Firefox and Opera, though it runs fastest in Chrome.
+ChickenPaint is supported in Edge, Chrome, Safari, Firefox and Opera, though it runs fastest in Chrome.
 
-Tablet pressure support by Wacom plugin is available for browsers that still support NPAPI plugins (IE 10, IE 11,
-Firefox 32-bit, Safari and Opera).
+Tablet pressure support by Wacom plugin is available for browsers that still support NPAPI plugins (Firefox 32-bit, 
+Safari and Opera).
 
-Native pen pressure support via Pointer Events is available for IE, Edge, Firefox and Chrome on Windows 8 and 10 (Windows 7 does not 
+Native pen pressure support via Pointer Events is available for Edge, Firefox and Chrome on Windows 8 and 10 (Windows 7 does not 
 support it), and macOS.
 
 In Firefox on Windows, you may need to set `dom.w3c_pointer_events.dispatch_by_pointer_messages` to `true` in [about:config]()
@@ -43,17 +43,24 @@ You can try it without an account [on the ChickenPaint Integration Example page]
 which shows how ChickenPaint can be fetched using NPM and loaded into your page.
 
 ## Building
-Building ChickenPaint requires [Node](https://nodejs.org/en/) to be installed (I'm using v10 LTS) along with GNU Make.
+Building ChickenPaint requires [Node](https://nodejs.org/en/) v20.19 / v22.12 or newer (I'm using v26 LTS) along with 
+GNU Make.
 
-In the root of ChickenPaint, run `npm ci` to install required dependencies. 
+In the root of ChickenPaint, run `pnpm install` (or `npm ci`) to install required dependencies.
 
-One of the development dependencies is `node-canvas`, which has some required system packages like `libcairo2`. 
-[Check out the full list of packages on their site](https://github.com/Automattic/node-canvas). You'll need to install 
-these for `npm ci` to succeed.
+One of the development dependencies is `node-canvas`, which ships prebuilt binaries for common platforms. If there's no 
+prebuilt binary for yours it'll be built from source, which needs some system packages like `libcairo2`. 
+[Check out the full list of packages on their site](https://github.com/Automattic/node-canvas).
 
 Then run `make all` to build ChickenPaint.
 The resulting `chickenpaint.js` file will be written to `resources/js`, and `chickenpaint.css` will be written to `resources/css`.
 You can use `make min` to build a minified version.
+
+The browser bundle is transpiled with Babel (via `babelify`). Everything that runs under Node, like the tests and code 
+generators, is plain ES modules and runs without transpiling.
+
+## Running tests
+Run `pnpm test` (or `npm test`) to run the unit tests with Mocha.
 
 ## Running locally
 Run `npm start` to start a local webserver for testing. Open the resulting link in your browser and the `example/index.html` 

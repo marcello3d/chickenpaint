@@ -1,4 +1,4 @@
-.PHONY: test blending-bench blending-test dist all min tools
+.PHONY: test blending-bench blending-test dist all min min-gz tools icon-font
 
 ENGINE_SOURCE = js/engine/* js/util/*
 
@@ -47,6 +47,8 @@ TOOLBAR_ICONS = \
 ICON_DARK_COLOUR = \#333
 ICON_LIGHT_COLOUR = \#e3e3e3
 
+FONT_SOURCE := resources/fonts/chickenpaint-symbols-source
+
 OSASCRIPT := $(shell command -v osascript 2> /dev/null)
 
 CAIROSVG := $(shell command -v cairosvg 2> /dev/null)
@@ -55,13 +57,15 @@ all : resources/css/chickenpaint.css resources/js/chickenpaint.js resources/js/c
 	resources/gfx/icons-dark-32.png resources/gfx/icons-dark-64.png \
 	resources/gfx/icons-light-32.png resources/gfx/icons-light-64.png
 
-dist: all min chickenpaint.zip
+dist: all min min-gz chickenpaint.zip
 
 ifdef OSASCRIPT
 	osascript -e 'display notification "Build successful" with title "ChickenPaint build complete"'
 endif
 
 min : resources/js/chickenpaint.min.js resources/js/chickenpaint-player.min.js resources/js/chickenpaint-player-worker.min.js
+
+min-gz : resources/js/chickenpaint.min.js.gz
 
 chickenpaint.zip: resources/css/chickenpaint.css resources/js/chickenpaint.js resources/js/chickenpaint.min.js resources/js/chickenpaint.min.js.map js/engine/CPBlend.js
 	rm -f $@
@@ -78,6 +82,12 @@ resources/css/chickenpaint.css : resources/css/chickenpaint.scss resources/fonts
 resources/js/chickenpaint.min.js resources/js/chickenpaint.min.js.map : resources/js/chickenpaint.js
 	cd resources/js && ../../node_modules/.bin/uglifyjs --compress --mangle \
 		--source-map "content='chickenpaint.js.map',filename='chickenpaint.min.js.map',url='chickenpaint.min.js.map',root='./'" --output chickenpaint.min.js -- chickenpaint.js
+
+# Pre-compressed copy for servers which can serve .gz files directly (e.g. nginx gzip_static).
+%.gz : %
+	zopfli -c $< > $@.tmp 2> /dev/null \
+		|| { echo "Zopfli unavailable, fallback to gzip"; gzip -9 -n -c $< > $@.tmp; }
+	mv $@.tmp $@
 
 resources/js/chickenpaint.js : js/engine/* js/gui/* js/util/* js/languages/* js/ChickenPaint.js js/engine/CPBlend.js lib/*
 	mkdir -p resources/js
@@ -132,37 +142,34 @@ resources/gfx/icons-source/light/%.svg : resources/gfx/icons-source/%.svg
 	mkdir -p resources/gfx/icons-source/light
 	sed 's/fill: *#33*/fill: $(ICON_LIGHT_COLOUR)/g' $< > $@
 
-test: thumbnail-test integration-test blending-test
+test: thumbnail-test integration-test
 
 tools: blending-bench blending-compare
-
-blending-bench: test/blending/bench/blending.js
-blending-compare: test/blending/test/blending.js
 
 thumbnail-test: test/thumbnail_test/thumbnail.js
 integration-test: test/integration_test/integration.js
 
-test/blending/compare/blending.js : js/engine/CPBlend.js js/engine/CPBlend2.js test/blending/compare/blending.es6.js $(ENGINE_SOURCE)
+test/blending/compare/blending.js : js/engine/CPBlend.js js/engine/CPBlendNew.js test/blending/compare/blending.es6.js $(ENGINE_SOURCE)
 	node_modules/.bin/browserify --standalone BlendingTest --outfile $@ -d -e test/blending/compare/blending.es6.js -t babelify
-
-test/blending/bench/blending.js : js/engine/CPBlend.js js/engine/CPBlend2.js test/blending/bench/blending.es6.js $(ENGINE_SOURCE)
-	node_modules/.bin/browserify --standalone BlendingBench --outfile $@ -d -e test/blending/bench/blending.es6.js -t babelify
 
 test/thumbnail_test/thumbnail.js : js/engine/CPImageLayer.js js/engine/CPColorBmp.js test/thumbnail_test/thumbnail.es6.js $(ENGINE_SOURCE)
 	node_modules/.bin/browserify --standalone ThumbnailTest --outfile $@ -d -e test/thumbnail_test/thumbnail.es6.js -t babelify
 
-test/integration_test/integration.js : test/integration_test/integration.es6.js $(ENGINE_SOURCE)
-	node_modules/.bin/browserify --standalone IntegrationTest --outfile $@ -d -e test/integration_test/integration.es6.js -t babelify
-
-js/engine/CPBlend2.js :
-	touch js/engine/CPBlend2.js
+test/integration_test/integration.js : test/integration_test/integration.mjs $(ENGINE_SOURCE)
+	node_modules/.bin/browserify --standalone IntegrationTest --outfile $@ -d -e test/integration_test/integration.mjs -t babelify
 
 js/engine/CPBlend.js : codegenerator/BlendGenerator.js
-	node codegenerator/BlendGenerator.js > js/engine/CPBlend.js
+	node codegenerator/BlendGenerator.js > $@
+
+js/engine/CPBlendNew.js : codegenerator/BlendGenerator.js
+	node codegenerator/BlendGenerator.js > $@
+
+icon-font :
+	node lib/build-icon-font.js $(FONT_SOURCE)/ChickenPaint\ Symbols.json resources/fonts
 
 clean :
-	rm -f resources/css/chickenpaint.css resources/js/chickenpaint{.js,.js.map} resources/js/chickenpaint.min{.js,.js.map}
-	rm -f resources/js/chickenpaint-player{.js,.js.map} resources/js/chickenpaint-player.min{.js,.js.map}
-	rm -f test/blending_bench/blending_test.js test/blending_bench/blending.js test/integration_test/integration.js js/engine/CPBlend.js
+	rm -f resources/css/chickenpaint.css resources/js/chickenpaint.* resources/js/chickenpaint-player.* resources/js/chickenpaint-player-worker.*
+	rm -f test/blending_bench/blending_test.js test/blending_bench/blending.js test/integration_test/integration.js js/engine/CPBlend.js js/engine/CPBlendNew.js
+	rm -f resources/fonts/ChickenPaint-Symbols.{scss,ttf,woff,woff2,eot}
 	rm -f chickenpaint.zip
 	rm -rf resources/gfx/icons-source/dark resources/gfx/icons-source/light

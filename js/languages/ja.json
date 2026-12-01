@@ -13,6 +13,7 @@
     "Paste": "貼り付け",
     "Select all": "すべて選択",
     "Deselect": "選択解除",
+    "Invert selection": "選択範囲を反転",
     "Transform": "変形",
   
   "Layers": "レイヤー",
@@ -87,6 +88,9 @@
     "Blend": "混色",
     "Spacing": "間隔",
     "Scattering": "散乱",
+    "Control brush opacity with pen pressure": "筆圧で不透明度を調整",
+    "Control brush size with pen pressure": "筆圧でブラシサイズを調整",
+    "Control brush scattering with pen pressure": "筆圧で散乱を調整",
     "Smoothing": "手ぶれ補正",
   
   "Color swatches": "カラーセット",
@@ -133,6 +137,13 @@
   
   "Tools": "ツール",
     "Marquee": "選択範囲",
+    "Lasso": "なげなわ",
+    "Magic wand": "自動選択",
+    "Feather": "ぼかし",
+    "Tolerance": "許容値",
+    "Contiguous": "隣接",
+    "Drag to draw freehand, or click to place corners for straight edges. Double-click or press Enter to finish. Backspace removes the last point.": "ドラッグでフリーハンド、クリックで頂点を打つと直線で選択できます。ダブルクリック、またはEnterで確定します。Backspaceで最後の頂点を削除。",
+    "Hold Shift to add to the selection, Alt (Option) to subtract from it.": "Shiftで選択範囲に追加、Alt（Option）で選択範囲から削除。",
     "Move tool": "移動",
     "Flood fill": "塗り潰し",
     "Gradient fill": "グラデーション",

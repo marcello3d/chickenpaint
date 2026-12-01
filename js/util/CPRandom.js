@@ -75,7 +75,7 @@ export default function CPRandom(seed) {
                 v1 = 2 * this.nextDouble() - 1; // between -1.0 and 1.0
                 v2 = 2 * this.nextDouble() - 1; // between -1.0 and 1.0
                 s = v1 * v1 + v2 * v2;
-            } while (s >= 1 || s == 0);
+            } while (s >= 1 || s === 0);
             
             var
                 multiplier = Math.sqrt(-2 * log(s) / s);

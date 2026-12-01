@@ -111,6 +111,12 @@ const
                     shortcut: "ctrl+d"
                 },
                 {
+                    name: "Invert selection",
+                    action: "CPInvertSelection",
+                    mnemonic: "I",
+                    shortcut: "ctrl+i"
+                },
+                {
                     name: "-"
                 },
                 {
@@ -202,7 +208,7 @@ const
                     name: "Fill",
                     action: "CPFill",
                     mnemonic: "F",
-                    shortcut: "ctrl+f",
+                    shortcut: "ctrl+f,ctrl+backspace",
                     title: "Fills the selected area with the current color"
                 },
                 {
@@ -600,9 +606,9 @@ export default function CPMainMenu(controller, mainGUI) {
 
                     // Rewrite the shortcuts to Mac-style
                     if (macPlatform) {
-                        entry.shortcut = entry.shortcut.replace(/SHIFT/im, "⇧");
-                        entry.shortcut = entry.shortcut.replace(/ALT/im, "⌥");
-                        entry.shortcut = entry.shortcut.replace(/CTRL/im, "⌘");
+                        entry.shortcut = entry.shortcut.replace(/SHIFT/gim, "⇧");
+                        entry.shortcut = entry.shortcut.replace(/ALT/gim, "⌥");
+                        entry.shortcut = entry.shortcut.replace(/CTRL/gim, "⌘");
                     }
 
                     shortcutDesc.className = "chickenpaint-shortcut";

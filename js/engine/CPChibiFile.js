@@ -722,13 +722,19 @@ function hasChibiMagicMarker(array) {
  * @param {CPArtwork} artwork
  * @param {?Object} options
  * @param {boolean} options.forceOldVersion - Mark this as a version 0.0 (ChibiPaint) drawing even if it uses new features
- * @param {boolean} options.immediate - Serialize every layer without yielding to the browser in between, so the file
- *                                      is of one moment even while drawing goes on (a copy kept on the device)
+ * @param {boolean} [options.yieldBetweenLayers=true] - Pause briefly after serializing each layer so that the browser
+ * stays responsive while saving large documents. Turn this off when nothing else needs to run (e.g. in tests).
+ * @param {boolean} [options.immediate] - Serialize every layer without yielding to the browser in between, so the file
+ *                                        is of one moment even while drawing goes on (a copy kept on the device). Same
+ *                                        as yieldBetweenLayers: false.
  *
  * @returns {Promise.<SerializeResult>}
  */
 export function save(artwork, options) {
     options = options || {};
+
+    const
+        yieldBetweenLayers = options.yieldBetweenLayers !== false && !options.immediate;
 
     return Promise.resolve().then(() => {
         const
@@ -765,11 +771,11 @@ export function save(artwork, options) {
             layerWritePromise = layerWritePromise.then(() => new Promise(function(resolve) {
                 deflator.push(serializeLayerChunk(layer), false);
 
-                if (options.immediate) {
-                    resolve();
-                } else {
+                if (yieldBetweenLayers) {
                     // Insert a setTimeout between each serialized layer, so we can maintain browser responsiveness
                     setTimeout(resolve, 10);
+                } else {
+                    resolve();
                 }
             }));
         }

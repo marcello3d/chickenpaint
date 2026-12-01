@@ -22,22 +22,49 @@
 
 import CPRect from "../util/CPRect.js";
 
-/**
- * 
- * @param width
- * @param height
- * @constructor
- */
-export default function CPBitmap(width, height) {
-    // Width and height forced to integers
-    this.width = width | 0;
-    this.height = height | 0;
+export default class CPBitmap {
+    /**
+     *
+     * @param width
+     * @param height
+     * @constructor
+     */
+    constructor(width, height) {
+        // Width and height forced to integers
+        this.width = width | 0;
+        this.height = height | 0;
+    }
+
+    getBounds() {
+        return new CPRect(0, 0, this.width, this.height);
+    }
+
+    isInside(x, y) {
+        return x >= 0 && y >= 0 && x < this.width && y < this.height;
+    }
+
+    /**
+     * Get the area that a flood fill is allowed to affect: the bitmap's bounds, optionally restricted to the given
+     * rectangle.
+     *
+     * @param {?CPRect} clipRect
+     * @param {?CPBitmap} mask - Selection mask which must have the same dimensions as this bitmap
+     * @returns {CPRect}
+     * @protected
+     */
+    _getFloodFillClip(clipRect, mask) {
+        if (mask && (mask.width !== this.width || mask.height !== this.height)) {
+            throw new Error("Flood fill selection mask must have the same dimensions as the bitmap");
+        }
+
+        let
+            clip = this.getBounds();
+
+        if (clipRect) {
+            clip.clipTo(clipRect);
+        }
+
+        return clip;
+    }
 }
 
-CPBitmap.prototype.getBounds = function() {
-    return new CPRect(0, 0, this.width, this.height);
-};
-
-CPBitmap.prototype.isInside = function(x, y) {
-    return x >= 0 && y >= 0 && x < this.width && y < this.height;
-};
