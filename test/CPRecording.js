@@ -29,6 +29,7 @@ import CPLayerGroup from "../js/engine/CPLayerGroup.js";
 import CPGreyBmp from "../js/engine/CPGreyBmp.js";
 import CPColorBmp from "../js/engine/CPColorBmp.js";
 import CPClip from "../js/engine/CPClip.js";
+import CPSelection from "../js/engine/CPSelection.js";
 import CPBlend from "../js/engine/CPBlend.js";
 import CPRecorder from "../js/engine/CPRecorder.js";
 import CPRecordingPlayer from "../js/engine/CPRecordingPlayer.js";
@@ -38,7 +39,7 @@ import {save as chiSave, load as chiLoad} from "../js/engine/CPChibiFile.js";
 import {
 	parseRecording, decodeEvents, layerList, rotateRGBA, hashImage, hashLayers, buildLayersFromTable, getLayerTable, layerBitmaps,
 	START_BLANK, START_CONTINUE, START_CONTINUE_FLAT, START_SNAPSHOT, START_REFERENCE, SOURCE_CHI, SOURCE_PNG, OP,
-	ENGINE_REVISION, writeChunk
+	ENGINE_REVISION, FORMAT_VERSION, writeChunk
 } from "../js/engine/CPRecordingFormat.js";
 import {encodePNG, decodePNG} from "../js/util/CPPNG.js";
 import {ByteReader, ByteWriter} from "../js/util/CPByteStream.js";
@@ -123,7 +124,7 @@ function assertSameDocument(actual, expected, message) {
 
 	assert.strictEqual(layerList(actual).indexOf(actual.getActiveLayer()), layerList(expected).indexOf(expected.getActiveLayer()), message + ": active layer");
 	assert.strictEqual(!!actual.isEditingMask(), !!expected.isEditingMask(), message + ": mask editing");
-	assert(actual.getSelection().equals(expected.getSelection()), message + ": selection");
+	assert(CPSelection.statesEqual(actual.getSelectionState(), expected.getSelectionState()), message + ": selection");
 }
 
 /**
@@ -297,10 +298,30 @@ function Driver(artwork, random, clock) {
 		[3, function select() {
 			if (chance(0.2)) {
 				artwork.rectangleSelection(new CPRect(0, 0, 0, 0));
-			} else {
+			} else if (chance(0.6)) {
 				artwork.rectangleSelection(randomRect());
+			} else {
+				artwork.rectangleSelection(randomRect(), int(4), chance(0.5) ? 0 : random() * 4);
 			}
 		}],
+		[1.5, function lasso() {
+			let
+				points = [];
+
+			for (let i = int(12); i >= 0; i--) {
+				points.push({x: random() * artwork.width * 1.2 - artwork.width * 0.1, y: random() * artwork.height * 1.2 - artwork.height * 0.1});
+			}
+			artwork.lassoSelection(points, int(4), chance(0.6) ? 0 : random() * 4, chance(0.7));
+		}],
+		[1.5, function magicWand() {
+			artwork.magicWandSelection(random() * artwork.width, random() * artwork.height, int(4), {
+				tolerance: int(100), contiguous: chance(0.7), sampleAllLayers: chance(0.3), antialias: chance(0.5),
+				feather: chance(0.6) ? 0 : random() * 3
+			});
+		}],
+		[0.5, function selectAll() { artwork.selectAll(); }],
+		[0.5, function invertSelection() { artwork.invertSelection(); }],
+		[0.5, function deselectAll() { artwork.deselectAll(); }],
 		[2, function move() {
 			let
 				copy = chance(0.2);
@@ -664,7 +685,7 @@ describe("CPBlendTree", function() {
 		artwork.fusionLayers();
 		// Redraw just the opaque half
 		artwork.setActiveLayer(top, false);
-		artwork.setSelection(new CPRect(8, 0, 16, 16));
+		artwork._setSelectionRect(new CPRect(8, 0, 16, 16));
 		artwork.invert();
 		artwork.invert();
 		assertCompositeIsFresh(artwork, "after redrawing the opaque half");
@@ -819,6 +840,32 @@ async function fuzzReplay(seed) {
  * Rewrite the engine revision of every session of a recording, as an older recorder would have written it (0 means
  * the field is absent).
  */
+/**
+ * Copy a recording with some chunks' payloads replaced.
+ *
+ * @param {Uint8Array} bytes
+ * @param {function(string, Uint8Array):Uint8Array} replace - Gets each chunk's type and payload, returns the payload
+ * @returns {Uint8Array}
+ */
+function rewriteChunks(bytes, replace) {
+	let
+		r = new ByteReader(bytes),
+		out = new ByteWriter(bytes.length + 64);
+
+	out.bytes(bytes.subarray(0, 8));
+	r.pos = 8;
+	while (r.remaining > 0) {
+		let
+			length = r.u32(),
+			type = String.fromCharCode(...r.bytes(4)),
+			payload = r.bytes(length);
+
+		r.u32();
+		writeChunk(out, type, replace(type, payload));
+	}
+	return out.toBytes();
+}
+
 function withEngineRevision(bytes, revision) {
 	let
 		r = new ByteReader(bytes),
@@ -834,9 +881,12 @@ function withEngineRevision(bytes, revision) {
 
 		r.u32();
 		if (type === "SESS") {
-			// The revision is the last field, a one-byte varint
-			assert.strictEqual(payload[payload.length - 1], ENGINE_REVISION);
-			payload = revision === 0 ? payload.subarray(0, payload.length - 1) : Uint8Array.of(...payload.subarray(0, payload.length - 1), revision);
+			// The revision and the events version are the last fields, one-byte varints
+			assert.strictEqual(payload[payload.length - 2], ENGINE_REVISION);
+			assert.strictEqual(payload[payload.length - 1], FORMAT_VERSION);
+			// Revision 0 is a recording from before both fields (which can't use the newer events either)
+			payload = revision === 0 ? payload.subarray(0, payload.length - 2)
+				: Uint8Array.of(...payload.subarray(0, payload.length - 2), revision, payload[payload.length - 1]);
 		}
 		writeChunk(out, type, payload);
 	}
@@ -993,13 +1043,133 @@ describe("CPRecorder and CPRecordingPlayer", function() {
 		}
 	});
 
+	it("should replay selections that change nothing as the engine that recorded them did", async function() {
+		// Before ChickenPaint 2.1 (engine revision < 2) every rectangle selection was an undo step, even one that
+		// changed nothing; now it isn't, so the undo after it undoes the stroke before it
+		for (let legacy of [false, true]) {
+			let
+				clock = makeClock(),
+				artwork = newBlankArtwork(32, 24),
+				recorder = new CPRecorder(artwork, {clock: clock, checkpointInterval: 1});
+
+			artwork.setLegacySelections(legacy);
+			artwork.setBrush(new CPBrushInfo({size: 5, alpha: 255, spacing: 0.15, tip: CPBrushInfo.TIP_ROUND_AA, isAA: true}));
+			artwork.rectangleSelection(new CPRect(2, 2, 30, 20));
+			artwork.beginStroke(4, 4, 1);
+			artwork.continueStroke(20, 10, 1);
+			artwork.endStroke();
+			artwork.rectangleSelection(new CPRect(2, 2, 30, 20));
+			artwork.undo();
+			artwork.fusionLayers();
+
+			let
+				bytes = recorder.getRecording(),
+				asRecorded = await replay(legacy ? withEngineRevision(bytes, 0) : bytes),
+				misread = await replay(withEngineRevision(bytes, legacy ? ENGINE_REVISION : 0));
+
+			assert.deepStrictEqual(asRecorded.drift, [], "legacy " + legacy);
+			assertSameDocument(asRecorded.artwork, artwork, "legacy " + legacy);
+			assertSameUndoHistory(asRecorded.artwork, artwork, "legacy " + legacy);
+			assert(misread.drift.length > 0, "legacy " + legacy + " replayed with the other behaviour");
+		}
+	});
+
+	it("should replay a free transform that was resumed and finished again as one undo step", async function() {
+		let
+			artwork = newBlankArtwork(40, 30);
+
+		artwork.setRandomSeed(7);
+		artwork.colorNoise();
+
+		let
+			recorder = new CPRecorder(artwork, {clock: makeClock()}),
+			amends = 0;
+
+		artwork.rectangleSelection(new CPRect(5, 5, 20, 15));
+
+		for (let [dx, dy] of [[30, 12], [-28, -3], [4, 2]]) {
+			let
+				t = new CPTransform();
+
+			assert(artwork.transformAffineBegin());
+			t.translate(dx, dy);
+			artwork.transformAffineAmend(t);
+			artwork.transformAffineFinish();
+		}
+		// The second and third resumed the first: still one step (after the selection's)
+		assert.strictEqual(artwork.getHistoryInfo().undoDepth, 2);
+
+		let
+			bytes = recorder.getRecording();
+
+		for (let payload of parseRecording(bytes).sessions[0].eventChunks) {
+			for (let event of decodeEvents(payload)) {
+				if (event.op === OP.TRANSFORM_2 && event.amend) {
+					amends++;
+				}
+			}
+		}
+		assert.strictEqual(amends, 2);
+
+		let
+			player = await replay(bytes);
+
+		assert.deepStrictEqual(player.drift, []);
+		assertSameDocument(player.artwork, artwork, "resumed transform");
+		assertSameUndoHistory(player.artwork, artwork, "resumed transform");
+	});
+
+	it("should record a selection mask the editor starts with", async function() {
+		let
+			artwork = newBlankArtwork(30, 30);
+
+		artwork.lassoSelection([{x: 2, y: 3}, {x: 25, y: 6}, {x: 12, y: 27.5}], CPArtwork.SELECTION_MODE_REPLACE, 1.5, true);
+		assert(!artwork.isSelectionRectangular());
+
+		let
+			recorder = new CPRecorder(artwork, {clock: makeClock()});
+
+		artwork.fill(0xFF336699);
+
+		let
+			player = await replay(recorder.getRecording());
+
+		assert.deepStrictEqual(player.drift, []);
+		assertSameDocument(player.artwork, artwork, "starting selection mask");
+	});
+
+	it("should read a version 2 session in a recording whose header is version 1, and reject newer events", function() {
+		let
+			artwork = newBlankArtwork(16, 16),
+			recorder = new CPRecorder(artwork, {clock: makeClock()});
+
+		artwork.selectAll();
+		artwork.invertSelection();
+
+		let
+			bytes = recorder.getRecording(),
+			// As the editor before version 2 wrote the header (a continued recording keeps it)
+			oldHeader = rewriteChunks(bytes, (type, payload) => type === "CPRH" ? Uint8Array.of(1, ...payload.subarray(1)) : payload),
+			parsed = parseRecording(oldHeader);
+
+		assert.strictEqual(parsed.version, 1);
+		assert.strictEqual(parsed.sessions[0].start.eventsVersion, FORMAT_VERSION);
+		assert.deepStrictEqual(decodeEvents(parsed.sessions[0].eventChunks[0]).map(event => event.op), [OP.SELECT_ALL, OP.INVERT_SELECTION]);
+
+		let
+			newerEvents = rewriteChunks(bytes, (type, payload) => type === "SESS"
+				? Uint8Array.of(...payload.subarray(0, payload.length - 1), FORMAT_VERSION + 1) : payload);
+
+		assert.throws(() => parseRecording(newerEvents), /newer than this player/);
+	});
+
 	it("should seek with keyframes to the same document as a replay from the start, whatever the memory budget", async function() {
 		function describeState(player) {
 			let
 				a = player.artwork;
 
 			return JSON.stringify([hashLayers(a), getLayerTable(a), layerList(a).indexOf(a.getActiveLayer()), !!a.isEditingMask(),
-				a.getSelection(), player.drift.length]);
+				a.getSelectionRect(), a.isSelectionRectangular(), player.drift.length]);
 		}
 
 		for (let seed = 1; seed <= 6; seed++) {

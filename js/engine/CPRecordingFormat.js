@@ -35,7 +35,12 @@ import {decodePNG} from "../util/CPPNG.js";
 
 export const
     MAGIC = Uint8Array.of(0x89, 0x43, 0x50, 0x52, 0x0d, 0x0a, 0x1a, 0x0a), // "\x89CPR\r\n\x1a\n"
-    FORMAT_VERSION = 1,
+    /**
+     * Version 2 added the events of non-rectangular selections (opcodes 58, 59 and 90-95). A recording continued by a
+     * newer editor keeps its first session's header (so that it stays a byte prefix of the new file), so each session
+     * also says which version its events need (SessionStart.eventsVersion).
+     */
+    FORMAT_VERSION = 2,
 
     CHUNK_HEADER = "CPRH",
     CHUNK_SESSION = "SESS",
@@ -68,8 +73,17 @@ export const
      *   0 - undo/redo of a cut wrote to the bitmap the layer (or its mask) had when the cut was made, even if the
      *       layer had been given a new one since (undoing "add layer mask" and redoing it makes a new mask)
      *   1 - undo/redo of a cut writes to the layer's current bitmap
+     *   2 - ChickenPaint 2.1's selections (masks): a selection change that changes nothing adds no undo step (and
+     *       keeps the redo history); before, every rectangle selection added one
      */
-    ENGINE_REVISION = 1,
+    ENGINE_REVISION = 2,
+
+    /**
+     * Kinds of selection in a recorded selection (the same as CPSelection's).
+     */
+    SELECTION_NONE = 0,
+    SELECTION_RECT = 1,
+    SELECTION_MASK = 2,
 
     SESSION_END_TRUNCATED = 1,
     SESSION_END_SIMPLE = 2,
@@ -127,6 +141,8 @@ export const OP = {
     COPY_MERGED: 55,
     PASTE: 56,
     TRANSFORM: 57,
+    TRANSFORM_2: 58,
+    SET_SELECTION_STATE: 59,
 
     FILL: 60,
     CLEAR: 61,
@@ -143,8 +159,32 @@ export const OP = {
     REDO: 71,
     CLEAR_HISTORY: 72,
 
-    CHECKPOINT: 80
+    CHECKPOINT: 80,
+
+    SELECT: 90,
+    LASSO: 91,
+    MAGIC_WAND: 92,
+    SELECT_ALL: 93,
+    INVERT_SELECTION: 94,
+    DESELECT: 95
 };
+
+/**
+ * The format version that each opcode needs (1 unless listed).
+ */
+const
+    OP_VERSION = new Map([
+        [OP.TRANSFORM_2, 2], [OP.SET_SELECTION_STATE, 2], [OP.SELECT, 2], [OP.LASSO, 2], [OP.MAGIC_WAND, 2],
+        [OP.SELECT_ALL, 2], [OP.INVERT_SELECTION, 2], [OP.DESELECT, 2]
+    ]);
+
+/**
+ * @param {int} op
+ * @returns {int} The format version that introduced the opcode
+ */
+export function opcodeVersion(op) {
+    return OP_VERSION.get(op) || 1;
+}
 
 /**
  * Tool state fields set by OP.TOOL. Field 0 is the RGB foreground color, 1 is "sample all layers", the rest are
@@ -166,7 +206,8 @@ const
     NO_PAYLOAD = new Set([
         OP.STROKE_END, OP.REMOVE_LAYER, OP.DUPLICATE_LAYER, OP.MERGE_DOWN, OP.MERGE_GROUP, OP.MERGE_ALL, OP.ADD_MASK,
         OP.REMOVE_MASK, OP.APPLY_MASK, OP.CLIP_CREATE, OP.CLIP_RELEASE, OP.CUT, OP.COPY, OP.COPY_MERGED, OP.CLEAR,
-        OP.FLIP_H, OP.FLIP_V, OP.INVERT, OP.UNDO, OP.REDO, OP.CLEAR_HISTORY
+        OP.FLIP_H, OP.FLIP_V, OP.INVERT, OP.UNDO, OP.REDO, OP.CLEAR_HISTORY,
+        OP.SELECT_ALL, OP.INVERT_SELECTION, OP.DESELECT
     ]),
 
     STREAM_NAMES = ["op", "dt", "dx", "dy", "p", "other"];
@@ -697,6 +738,7 @@ function readRect(r) {
  * @property {boolean} editingMask
  * @property {{left, top, right, bottom}} selection
  * @property {int} engine - ENGINE_REVISION the session was recorded with (0 if absent)
+ * @property {int} eventsVersion - The format version the session's events need (1 if absent)
  */
 
 /**
@@ -733,6 +775,7 @@ export function encodeSessionStart(start) {
     w.u8(start.editingMask ? 1 : 0);
     writeRect(w, start.selection);
     w.varint(start.engine === undefined ? ENGINE_REVISION : start.engine);
+    w.varint(start.eventsVersion === undefined ? FORMAT_VERSION : start.eventsVersion);
 
     return w.toBytes();
 }
@@ -776,6 +819,11 @@ export function decodeSessionStart(r) {
     start.selection = readRect(r);
     // Fields appended later are absent from older recordings
     start.engine = r.remaining > 0 ? r.varint() : 0;
+    start.eventsVersion = r.remaining > 0 ? r.varint() : 1;
+
+    if (start.eventsVersion > FORMAT_VERSION) {
+        throw new Error("Recording format " + start.eventsVersion + " is newer than this player");
+    }
 
     return start;
 }
@@ -884,6 +932,45 @@ export function buildLayersFromTable(artwork, start, bitmaps, CPGreyBmp) {
 }
 
 // == Events ===========================================================================================================
+
+/**
+ * A selection as events store it.
+ *
+ * @typedef {Object} RecordedSelection
+ * @property {int} kind - SELECTION_NONE, SELECTION_RECT or SELECTION_MASK
+ * @property {{left, top, right, bottom}} rect - The rectangle, or the bounds of the mask (all zero for none)
+ * @property {?Uint8Array} png - For a mask: a greyscale PNG of the mask within rect
+ */
+
+/**
+ * @param {ByteWriter} w
+ * @param {ByteWriter} blobs
+ * @param {RecordedSelection} selection
+ */
+function writeSelection(w, blobs, selection) {
+    w.u8(selection.kind);
+    writeRect(w, selection.rect);
+    if (selection.kind === SELECTION_MASK) {
+        blobs.blob(selection.png);
+    }
+}
+
+/**
+ * @param {ByteReader} r
+ * @param {ByteReader} blobs
+ * @returns {RecordedSelection}
+ */
+function readSelection(r, blobs) {
+    let
+        kind = r.u8(),
+        rect = readRect(r);
+
+    if (kind > SELECTION_MASK) {
+        throw new Error("Bad selection");
+    }
+
+    return {kind: kind, rect: rect, png: kind === SELECTION_MASK ? blobs.blob() : null};
+}
 
 /**
  * Per-chunk delta coding state (reset at every EVTS chunk, so chunks decode independently).
@@ -1014,7 +1101,13 @@ export class EventChunkWriter {
                 }
                 break;
             case OP.TRANSFORM:
-                writeRect(w, event.selection);
+            case OP.TRANSFORM_2:
+                if (event.op === OP.TRANSFORM) {
+                    writeRect(w, event.selection);
+                } else {
+                    w.u8(event.amend ? 1 : 0);
+                    writeSelection(w, this.blobs, event.selection);
+                }
                 w.varint(event.layer);
                 w.u8(event.mask ? 1 : 0);
                 w.varint(event.changes.length);
@@ -1061,6 +1154,38 @@ export class EventChunkWriter {
                 break;
             case OP.CHECKPOINT:
                 w.u32(event.hash);
+                break;
+            case OP.SET_SELECTION_STATE:
+                writeSelection(w, this.blobs, event.selection);
+                break;
+            case OP.SELECT:
+                w.varint(event.mode);
+                w.num(event.feather);
+                writeRect(w, event.rect);
+                break;
+            case OP.LASSO: {
+                let
+                    x = 0, y = 0;
+
+                w.varint(event.mode);
+                w.num(event.feather);
+                w.u8(event.antialias ? 1 : 0);
+                w.varint(event.points.length);
+                for (let point of event.points) {
+                    w.svarint(point.x - x);
+                    w.svarint(point.y - y);
+                    x = point.x;
+                    y = point.y;
+                }
+                break;
+            }
+            case OP.MAGIC_WAND:
+                w.svarint(event.x);
+                w.svarint(event.y);
+                w.varint(event.mode);
+                w.num(event.tolerance);
+                w.u8((event.contiguous ? 1 : 0) | (event.sampleAllLayers ? 2 : 0) | (event.antialias ? 4 : 0));
+                w.num(event.feather);
                 break;
             default:
                 throw new Error("Can't encode event " + event.op);
@@ -1261,7 +1386,13 @@ export function decodeEvents(payload, inflated) {
                     }
                     break;
                 case OP.TRANSFORM:
-                    event.selection = readRect(w);
+                case OP.TRANSFORM_2:
+                    if (op === OP.TRANSFORM) {
+                        event.selection = readRect(w);
+                    } else {
+                        event.amend = w.u8() !== 0;
+                        event.selection = readSelection(w, blobs);
+                    }
                     event.layer = w.varint();
                     event.mask = w.u8() !== 0;
                     event.changes = [];
@@ -1309,6 +1440,44 @@ export function decodeEvents(payload, inflated) {
                 case OP.CHECKPOINT:
                     event.hash = w.u32();
                     break;
+                case OP.SET_SELECTION_STATE:
+                    event.selection = readSelection(w, blobs);
+                    break;
+                case OP.SELECT:
+                    event.mode = w.varint();
+                    event.feather = w.num();
+                    event.rect = readRect(w);
+                    break;
+                case OP.LASSO: {
+                    let
+                        x = 0, y = 0;
+
+                    event.mode = w.varint();
+                    event.feather = w.num();
+                    event.antialias = w.u8() !== 0;
+                    event.points = [];
+                    for (let j = w.varint(); j > 0; j--) {
+                        x += w.svarint();
+                        y += w.svarint();
+                        event.points.push({x: x, y: y});
+                    }
+                    break;
+                }
+                case OP.MAGIC_WAND: {
+                    event.x = w.svarint();
+                    event.y = w.svarint();
+                    event.mode = w.varint();
+                    event.tolerance = w.num();
+
+                    let
+                        flags = w.u8();
+
+                    event.contiguous = (flags & 1) !== 0;
+                    event.sampleAllLayers = (flags & 2) !== 0;
+                    event.antialias = (flags & 4) !== 0;
+                    event.feather = w.num();
+                    break;
+                }
                 default:
                     throw new Error("Unknown event opcode " + op);
             }

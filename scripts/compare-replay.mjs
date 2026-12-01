@@ -6,9 +6,11 @@
 // <oldRoot> and <newRoot> are checkouts of this repository (each with js/engine/CPBlend.js generated, e.g. by
 // `make all`, and node_modules: link the same one). <oldRoot> replays as rebuildFromRecording did before
 // (keyframeMemory 0), <newRoot> as it does now (no keyframes, verify off, the composite merged at the end in bands).
-// Besides the files given, it records
-// synthetic drawings (several sizes, with layers, masks, blend modes, textures, all brush tips, flood fills, undo and
-// redo) with <newRoot>'s recorder. Exits 1 on any difference.
+// Besides the files given, it records synthetic drawings with <oldRoot>'s recorder (so that both can read them, and
+// <newRoot> must replay what the old editor recorded): several sizes, with layers, masks, blend modes, textures, all
+// brush tips, flood fills, undo and redo; and editing sessions with rectangle selections (repeated and empty ones
+// too), moves, cut/copy/paste, fills, gradients, flips, noise, invert, blur, free transforms (resumed ones too) and mask
+// editing. Exits 1 on any difference.
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,6 +30,10 @@ async function loadEngine(root) {
 		CPRecorder: (await load("js/engine/CPRecorder.js")).default,
 		CPRecordingPlayer: (await load("js/engine/CPRecordingPlayer.js")).default,
 		CPBlend: (await load("js/engine/CPBlend.js")).default,
+		CPRect: (await load("js/util/CPRect.js")).default,
+		CPTransform: (await load("js/util/CPTransform.js")).default,
+		CPColorBmp: (await load("js/engine/CPColorBmp.js")).default,
+		CPClip: (await load("js/engine/CPClip.js")).default,
 		fmt: await load("js/engine/CPRecordingFormat.js"),
 	};
 }
@@ -121,6 +127,108 @@ function synthetic(E, { width, height, strokes, seed }) {
 	return recorder.getRecording({ rotation: 0 });
 }
 
+/** An editing session with the selection, clipboard, fill, filter and transform operations, recorded with E's recorder. */
+function syntheticEditing(E, { width, height, steps, seed }) {
+	const random = mulberry32(seed);
+	const int = (n) => Math.floor(random() * n);
+	const chance = (p) => random() < p;
+	let time = 0;
+	const clock = () => time;
+	const art = new E.CPArtwork(width, height);
+	art.addBackgroundLayer();
+	const recorder = new E.CPRecorder(art, { clock, checkpointInterval: 30 });
+	const rect = () => {
+		const x = int(width + 20) - 10, y = int(height + 20) - 10;
+		return new E.CPRect(x, y, x + int(width), y + int(height));
+	};
+	let lastRect = null;
+	art.setBrush(new E.CPBrushInfo({ size: 6, alpha: 200, spacing: 0.1, tip: 0, isAA: true }));
+
+	for (let step = 0; step < steps; step++) {
+		time += 50 + int(400);
+		if (chance(0.5)) art.fusionLayers();
+		const r = random() * 100;
+		const paintable = () => art.isActiveLayerDrawable();
+		if (r < 18) {
+			if (chance(0.3)) art.setForegroundColor(int(0x1000000));
+			if (chance(0.2)) art.setBrush(new E.CPBrushInfo({ size: 1 + int(30), alpha: 30 + int(226), spacing: 0.1, tip: int(5), isAA: chance(0.8), brushMode: [0, 0, 1, 4, 5, 6][int(6)] }));
+			let x = random() * width, y = random() * height;
+			if (art.beginStroke(x, y, random())) {
+				for (let i = int(20); i > 0; i--) {
+					time += 8;
+					x += (random() - 0.5) * 20;
+					y += (random() - 0.5) * 20;
+					art.continueStroke(x, y, random());
+				}
+				art.endStroke();
+			}
+		} else if (r < 30) {
+			// Repeating the same rectangle, or deselecting when nothing is selected, used to add an undo step anyway
+			const choice = random();
+			lastRect = choice < 0.2 ? new E.CPRect(0, 0, 0, 0) : choice < 0.4 && lastRect ? lastRect : rect();
+			art.rectangleSelection(lastRect);
+		} else if (r < 36) {
+			const copy = chance(0.2);
+			for (let i = int(4) + 1; i > 0; i--) art.move(int(21) - 10, int(21) - 10, copy);
+		} else if (r < 39) {
+			if (paintable() && art.isCutSelectionAllowed()) art.cutSelection();
+		} else if (r < 42) {
+			if (paintable() && art.isCopySelectionAllowed()) art.copySelection();
+		} else if (r < 43) {
+			if (art.isCopySelectionMergedAllowed()) art.copySelectionMerged();
+		} else if (r < 47) {
+			art.pasteClipboard();
+		} else if (r < 48) {
+			const bmp = new E.CPColorBmp(1 + int(20), 1 + int(20));
+			for (let i = 0; i < bmp.data.length; i++) bmp.data[i] = int(256);
+			art.setClipboard(new E.CPClip(bmp, int(width), int(height)));
+			art.pasteClipboard();
+		} else if (r < 52) {
+			if (paintable()) art.fill((int(0x1000000) | (int(256) << 24)) >>> 0);
+		} else if (r < 53) {
+			if (paintable()) art.clear();
+		} else if (r < 57) {
+			if (paintable()) { art.setForegroundColor(int(0x1000000)); art.floodFill(random() * width, random() * height); }
+		} else if (r < 60) {
+			if (paintable()) art.gradientFill(int(width), int(height), int(width), int(height), [(int(0x1000000) | (255 << 24)) >>> 0, (int(0x1000000) | (int(256) << 24)) | 0]);
+		} else if (r < 62) {
+			if (chance(0.5)) art.hFlip(); else art.vFlip();
+		} else if (r < 64) {
+			if (paintable()) { if (chance(0.5)) art.monochromaticNoise(); else if (art.isColorNoiseAllowed()) art.colorNoise(); }
+		} else if (r < 66) {
+			if (paintable()) art.invert();
+		} else if (r < 68) {
+			if (paintable()) art.boxBlur(1 + int(3), 1 + int(3), 1 + int(2));
+		} else if (r < 74) {
+			// Free transforms, often one right after another (which the new editor resumes)
+			for (let n = chance(0.5) ? 2 : 1; n > 0; n--) {
+				if (art.transformAffineBegin()) {
+					for (let i = int(3); i >= 0; i--) {
+						const t = new E.CPTransform();
+						t.translate(int(11) - 5, int(11) - 5);
+						if (chance(0.5)) t.rotateAroundPoint(random() * 0.5, width / 2, height / 2);
+						art.transformAffineAmend(t);
+					}
+					if (chance(0.15)) art.transformAffineAbort(); else art.transformAffineFinish();
+				}
+			}
+		} else if (r < 78) {
+			art.addLayer(chance(0.2) ? "group" : "layer");
+		} else if (r < 80) {
+			art.addLayerMask();
+		} else if (r < 85) {
+			const layers = E.fmt.layerList(art);
+			const l = layers[int(layers.length)];
+			art.setActiveLayer(l, !!l.mask && chance(0.4));
+		} else if (r < 93) {
+			for (let i = int(3) + 1; i > 0; i--) art.undo();
+		} else {
+			for (let i = int(3) + 1; i > 0; i--) art.redo();
+		}
+	}
+	return recorder.getRecording({ rotation: 0 });
+}
+
 async function rebuild(E, bytes, isNew) {
 	const options = isNew ? { keyframeMemory: 0, keyframeInterval: 0, verify: false, fuseAfterStrokes: false } : { keyframeMemory: 0 };
 	const player = new E.CPRecordingPlayer(bytes, options);
@@ -148,7 +256,11 @@ function describe(E, artwork) {
 	const fusion = artwork.fusionLayers();
 	parts.push("fusion " + E.fmt.hashImage(fusion.width, fusion.height, fusion.data));
 	const active = artwork.getActiveLayer();
-	parts.push("active " + (active && active.name) + " " + artwork.isEditingMask());
+	parts.push("active " + (active && active.name) + " " + !!artwork.isEditingMask());
+	// The selection: a rectangle (or none) either way, for a recording the old editor made
+	const sel = artwork.getSelectionRect ? artwork.getSelectionRect() : artwork.getSelection();
+	const kind = artwork.hasSelection ? (artwork.hasSelection() ? (artwork.isSelectionRectangular() ? "rect" : "mask") : "none") : (sel.isEmpty() ? "none" : "rect");
+	parts.push("selection " + kind + (kind === "none" ? "" : " " + [sel.left, sel.top, sel.right, sel.bottom].join(",")));
 	return parts.join("|");
 }
 
@@ -168,7 +280,10 @@ function history(E, artwork) {
 
 const cases = files.map((file) => ({ name: path.basename(file), bytes: new Uint8Array(fs.readFileSync(file)) }));
 for (const [width, height, strokes, seed] of [[400, 300, 60, 1], [800, 600, 300, 2], [1200, 1000, 600, 3], [1100, 900, 1500, 4], [640, 480, 200, 5]]) {
-	cases.push({ name: `synthetic ${width}x${height} ${strokes} strokes`, bytes: synthetic(NEW, { width, height, strokes, seed }) });
+	cases.push({ name: `synthetic ${width}x${height} ${strokes} strokes`, bytes: synthetic(OLD, { width, height, strokes, seed }) });
+}
+for (const [width, height, steps, seed] of [[60, 50, 400, 11], [120, 90, 600, 12], [200, 150, 800, 13], [90, 140, 1500, 14], [300, 200, 500, 15], [64, 64, 3000, 16]]) {
+	cases.push({ name: `editing ${width}x${height} ${steps} steps`, bytes: syntheticEditing(OLD, { width, height, steps, seed }) });
 }
 
 let failures = 0;

@@ -258,6 +258,18 @@ export default function CPArtwork(_width, _height) {
         legacyCutUndo = false,
 
         /**
+         * Replay recordings made before selections became masks the way they were made (see setLegacySelections()).
+         */
+        legacySelections = false,
+
+        /**
+         * Nothing selected (see strokeSelection())
+         *
+         * @type {CPSelection}
+         */
+        noSelection = new CPSelection(_width, _height),
+
+        /**
          * @type {CPUndo[]}
          */
         redoList = [],
@@ -390,6 +402,32 @@ export default function CPArtwork(_width, _height) {
      * @param {(CPColorBmp|CPGreyBmp)} target
      * @param {CPRect} rect - The area that was painted
      */
+    /**
+     * @param {(CPSelectionState|CPRect)} selection
+     * @returns {CPSelectionState}
+     */
+    function selectionStateOf(selection) {
+        if (selection instanceof CPRect) {
+            let
+                result = new CPSelection(that.width, that.height),
+                rect = selection.clone();
+
+            rect.roundNearest();
+            result.setSelectionRect(rect);
+
+            return result.saveState();
+        }
+        return selection;
+    }
+
+    /**
+     * @returns {CPSelection} The selection that brush strokes and flood fills keep to (none at all for the legacy
+     * behaviour, see setLegacySelections())
+     */
+    function strokeSelection() {
+        return legacySelections ? noSelection : curSelection;
+    }
+
     function clipPaintToSelection(target, rect) {
         curSelection.restoreUnselected(target, target instanceof CPGreyBmp ? undoMask : undoImage, rect);
     }
@@ -922,7 +960,7 @@ export default function CPArtwork(_width, _height) {
                     paintingModes[curBrush.brushMode].mergeOntoMask(destMask, undoMask, curColor & 0xFF);
                 }
 
-                curSelection.restoreUnselected(destMask, undoMask, strokedRegion);
+                strokeSelection().restoreUnselected(destMask, undoMask, strokedRegion);
             } else {
                 let
                     destImage = curLayer.image,
@@ -946,7 +984,7 @@ export default function CPArtwork(_width, _height) {
                  * every pixel in the strokedRegion has either been recomputed from the undoImage by the merge above,
                  * or was never painted (so is still equal to the undoImage).
                  */
-                curSelection.restoreUnselected(destImage, undoImage, strokedRegion);
+                strokeSelection().restoreUnselected(destImage, undoImage, strokedRegion);
             }
 
             strokedRegion.makeEmpty();
@@ -1317,8 +1355,8 @@ export default function CPArtwork(_width, _height) {
      * without its history replays the same as the original).
      *
      * @returns {{undoDepth: int, redoDepth: int, topMergeable: boolean}} topMergeable is true if the next undoable
-     * operation could be merged into the most recent one, or amend it (a move), so that undoing it would also undo the
-     * earlier change.
+     * operation could be merged into the most recent one, or amend it (a move, or a free transform that is resumed),
+     * so that undoing it would also undo the earlier change.
      */
     this.getHistoryInfo = function() {
         let
@@ -1327,7 +1365,8 @@ export default function CPArtwork(_width, _height) {
         return {
             undoDepth: undoList.length,
             redoDepth: redoList.length,
-            topMergeable: !!top && (top.merge !== CPUndo.prototype.merge || top instanceof CPActionMoveSelection)
+            topMergeable: !!top && (top.merge !== CPUndo.prototype.merge || top instanceof CPActionMoveSelection
+                || top instanceof CPActionAffineTransformSelection || top instanceof CPActionRecordedChange)
         };
     };
 
@@ -1510,15 +1549,16 @@ export default function CPArtwork(_width, _height) {
 
         if (target) {
             let
-                paintArea = this.getPaintBounds();
+                selection = strokeSelection(),
+                paintArea = selection.getBounds();
 
 	        prepareForLayerPaintUndo();
 	        paintUndoArea = paintArea.clone();
 
-	        curSelection.floodFill(target, ~~x, ~~y, curColor | 0xff000000);
+	        selection.floodFill(target, ~~x, ~~y, curColor | 0xff000000);
 
 	        // Blend partially-selected pixels back towards their original values
-	        clipPaintToSelection(target, paintArea);
+	        selection.restoreUnselected(target, target instanceof CPGreyBmp ? undoMask : undoImage, paintArea);
 
 	        addUndo(new CPUndoPaint());
 	        invalidateLayerPaint(curLayer, paintArea);
@@ -1789,7 +1829,7 @@ export default function CPArtwork(_width, _height) {
         const
             diff = CPSelection.createDiff(before, curSelection);
 
-        if (!CPSelection.diffIsEmpty(diff)) {
+        if (!CPSelection.diffIsEmpty(diff) || legacySelections) {
             addUndo(new CPUndoSelectionChange(diff));
         }
 
@@ -2214,12 +2254,60 @@ export default function CPArtwork(_width, _height) {
      *
      * @param {Object[]} changes - Array of {layer: CPLayer, rect: CPRect, image: ?CPColorBmp, mask: ?CPGreyBmp}, where
      *                             image and mask (if present) hold the new pixels of rect.
-     * @param {CPRect} selection - The selection after the change
+     * @param {(CPRect|CPSelectionState)} selection - The selection after the change (a rectangle, or a state as
+     *                                               getSelectionState() gives)
      * @param {CPLayer} layer - Layer to make active
      * @param {boolean} selectMask - Select the mask of that layer for editing
+     * @param {boolean} [amend] - The change replaces the recorded change at the top of the undo history (a free
+     *                            transform that was resumed and finished again, see transformAffineBegin()): that one
+     *                            is undone and leaves the history, so that undoing this one goes back to before both.
+     *                            The changes must then cover the area of the one replaced.
      */
-    this.applyRecordedChange = function(changes, selection, layer, selectMask) {
+    this.applyRecordedChange = function(changes, selection, layer, selectMask, amend) {
+        if (amend) {
+            let
+                top = getActiveOperation();
+
+            if (top instanceof CPActionRecordedChange) {
+                undoList.pop();
+                top.undo();
+            }
+        }
         addUndo(new CPActionRecordedChange(changes, selection, layer, selectMask));
+    };
+
+    /**
+     * Get a snapshot of the selection (see setSelectionState()).
+     *
+     * @returns {CPSelectionState}
+     */
+    this.getSelectionState = function() {
+        return curSelection.saveState();
+    };
+
+    /**
+     * Replace the selection with one taken by getSelectionState() (or a rectangle), without creating an undo entry.
+     *
+     * @param {(CPSelectionState|CPRect)} state
+     */
+    this.setSelectionState = function(state) {
+        curSelection.restoreState(selectionStateOf(state));
+        callListenersSelectionChange();
+    };
+
+    /**
+     * Before ChickenPaint 2.1's selections (masks), the selection was a rectangle that only some operations heeded:
+     *
+     * - a selection change that changed nothing was added to the undo history anyway (each rectangle selection made
+     *   an undo step, and cleared the redo history);
+     * - brush strokes and flood fills ignored the selection.
+     *
+     * Recordings made with that behaviour must be replayed with it (CPRecordingPlayer sets this).
+     *
+     * @param {boolean} legacy
+     */
+    this.setLegacySelections = function(legacy) {
+        legacySelections = !!legacy;
     };
 	
 	/**
@@ -2250,7 +2338,7 @@ export default function CPArtwork(_width, _height) {
         beginPaintingInteraction();
 
         paintingModes[curBrush.brushMode].beginStroke({
-            selection: curSelection,
+            selection: strokeSelection(),
             undoImage: maskEditingMode ? undoMask : undoImage
         });
 
@@ -2295,7 +2383,7 @@ export default function CPArtwork(_width, _height) {
         paintingModes[curBrush.brushMode].endStroke();
 
         // Painting outside the selection was reverted, so it doesn't need saving for undo
-        paintUndoArea.clipTo(this.getPaintBounds());
+        paintUndoArea.clipTo(strokeSelection().getBounds());
 
         // Did we end up painting anything?
         if (!paintUndoArea.isEmpty()) {
@@ -4078,8 +4166,8 @@ export default function CPArtwork(_width, _height) {
      */
     function CPActionRecordedChange(changes, selection, layer, selectMask) {
         const
-            fromSelection = that.getSelection(),
-            toSelection = selection.clone(),
+            fromSelection = curSelection.saveState(),
+            toSelection = selectionStateOf(selection),
             fromLayer = curLayer,
             fromMask = maskEditingMode;
 
@@ -4115,21 +4203,22 @@ export default function CPArtwork(_width, _height) {
 
         this.undo = function() {
             apply(false);
-            that.setSelection(fromSelection);
+            curSelection.restoreState(fromSelection);
             that.setActiveLayer(fromLayer, fromMask);
             callListenersSelectionChange();
         };
 
         this.redo = function() {
             apply(true);
-            that.setSelection(toSelection);
+            curSelection.restoreState(toSelection);
             that.setActiveLayer(layer, selectMask);
             callListenersSelectionChange();
         };
 
         this.getMemoryUsed = function(undone, param) {
             return changes.map(change => [change.newImage, change.newMask, change.oldImage, change.oldMask]
-                .map(bmp => bmp ? bmp.data.byteLength : 0).reduce(sum, 0)).reduce(sum, 0);
+                .map(bmp => bmp ? bmp.data.byteLength : 0).reduce(sum, 0)).reduce(sum, 0)
+                + CPSelection.getStateMemorySize(fromSelection) + CPSelection.getStateMemorySize(toSelection);
         };
 
         this.redo();

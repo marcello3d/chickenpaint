@@ -89,15 +89,17 @@ operations, selections, fills, undo and redo — and is replayed by calling the 
 called. Pixels are only stored for what can't be regenerated:
 
 * the starting canvas, when it isn't blank and isn't the end of a previous recording (see [Sessions](#sessions));
-* the result of a free transform (it's rendered by the browser's canvas, which differs between browsers);
+* the result of a free transform, and the selection it leaves (both are rendered by the browser's canvas, which differs
+  between browsers);
+* a selection mask the editor already had when the session started;
 * a pasted image that didn't come from a copy or cut made while recording (the host called `setClipboard()`);
 * brush textures.
 
 To make the replay exact (it's checked by the tests in `test/CPRecording.js`, which replay random editing and compare
 every pixel of every layer and mask, and the whole undo history):
 
-* While recording, stroke coordinates and pressures are rounded to what the file stores (1/16 pixel, pressure 0..255)
-  before they reach the engine.
+* While recording, stroke and lasso coordinates and pressures are rounded to what the file stores (1/16 pixel,
+  pressure 0..255) before they reach the engine.
 * The random number generator (brush scattering, noise fills) is seeded for each stroke and fill, and the seed stored.
 * `Math.sin`, `Math.cos` and `Math.log` may differ between browsers, so the brush engine uses deterministic versions
   (`js/util/CPMath.js`, ports of fdlibm).
@@ -158,7 +160,7 @@ new session and a new `CPRE`.
 #### `CPRH` file header
 
 ```
-varint  format version (1)
+varint  format version (1 or 2)
 varint  number of metadata entries
         (string key, string value) * entries    e.g. "Software" = "ChickenPaint"
 ```
@@ -182,7 +184,12 @@ varint  active layer (index into the layer table)
 u8      1 if the active layer's mask is being edited, else 0
 rect    selection (all zero for none)
 varint  engine revision (0 if absent: it was added later, and readers ignore bytes after the fields they know)
+varint  events version: the format version this session's events need (1 if absent)
 ```
+
+A continued recording keeps the header its first session wrote (so that it stays a byte prefix of the new file, see
+[Container](#container)), so the header's format version can be older than the events of a later session; the session's
+events version says what they need. A reader rejects a header or a session whose version is newer than it knows.
 
 The engine revision tells the player to reproduce engine behaviour that has since been fixed, so that a recording keeps
 replaying the way it was made:
@@ -191,6 +198,7 @@ replaying the way it was made:
 |----------|--------------------------------------------------------------------------------------------------------------|
 | 0        | Undoing or redoing a cut writes to the bitmap the layer (or its mask) had when the cut was made, even after undoing past "add layer mask" and redoing it gave the layer a new mask |
 | 1        | Undoing or redoing a cut writes to the layer's current bitmap                                                 |
+| 2        | ChickenPaint 2.1 selections (masks: lasso, magic wand, feathering, modes): a selection change that changes nothing adds no undo step, and keeps the redo history. Before, every rectangle selection (op 50) added an undo step and cleared the redo history, even when it left the selection as it was |
 
 The layer table lists every layer and group in *table order*: depth-first, each group followed by its children, children
 from bottom to top. Each entry:
@@ -245,7 +253,8 @@ Stroke x, y and pressure are relative to the previous stroke point in the same c
 pressure = 255 at the start of every `EVTS` chunk, so each chunk decodes on its own. A writer may start a new chunk at
 any event; ChickenPaint does every 16384 events or 1MB.
 
-Unknown opcodes can't be skipped, so adding events requires a new format version.
+Unknown opcodes can't be skipped, so adding events requires a new format version. Version 2 added opcodes 58, 59 and
+90-95 (non-rectangular selections, ChickenPaint 2.1); a version 1 reader can't read a session that uses them.
 
 ### Events
 
@@ -288,6 +297,8 @@ player makes. "Layer" fields are layer ids (see [Layer ids](#layer-ids)).
 | 55 | copy merged      |                                                                        | `copySelectionMerged()`                        |
 | 56 | paste            | `u8` 1 if the image is included; if so `svarint` x, `svarint` y, `u8` 1 for greyscale, and the `PNG` (blobs) | `setClipboard(new CPClip(image, x, y))` if included; `pasteClipboard()` |
 | 57 | free transform   | `rect` selection after, `varint` layer, `u8` mask edited, `varint` n, then n × (`varint` layer, `u8` flags: 1 image, 2 mask, `varint` left, `varint` top, `varint` width, `varint` height); the image then mask `PNG` of each (blobs) | `applyRecordedChange()`: replaces those pixels as one undoable step |
+| 58 | free transform (2) | `u8` 1 if it amends the previous one, `selection` after, then as op 57 from the layer on (the selection's `PNG`, if any, comes before the changes' in the blobs) | `applyRecordedChange()`. An amending one first undoes the free transform at the top of the undo history and drops it from the history (the editor resumed that transform and finished it again: one undo step), and its changes cover that one's area too. Version 2 |
+| 59 | set selection    | `selection`                                                            | `setSelectionState()` (not undoable): a selection mask the editor had when the session started. Version 2 |
 | 60 | fill             | `u32` ARGB color                                                       | `fill(color)`                                  |
 | 61 | clear            |                                                                        | `clear()`                                      |
 | 62 | flood fill       | `svarint` x, `svarint` y                                               | `floodFill(x, y)`                              |
@@ -302,6 +313,21 @@ player makes. "Layer" fields are layer ids (see [Layer ids](#layer-ids)).
 | 71 | redo             |                                                                        | `redo()`                                       |
 | 72 | clear history    |                                                                        | `clearHistory()`                               |
 | 80 | checkpoint       | `u32` composite hash                                                   | compares the composite hash (see Hashes)       |
+| 90 | select           | `varint` mode, `num` feather, `rect`                                   | `rectangleSelection(rect, mode, feather)`. Version 2 |
+| 91 | lasso            | `varint` mode, `num` feather, `u8` antialias, `varint` n, n × (`svarint` dx, `svarint` dy): the points in 1/16 pixels, each relative to the previous one (the first to 0, 0) | `lassoSelection(points / 16, mode, feather, antialias)`. Version 2 |
+| 92 | magic wand       | `svarint` x, `svarint` y, `varint` mode, `num` tolerance, `u8` flags: 1 contiguous, 2 sample all layers, 4 antialias; `num` feather | `magicWandSelection(x, y, mode, {...})`. Version 2 |
+| 93 | select all       |                                                                        | `selectAll()`. Version 2                       |
+| 94 | invert selection |                                                                        | `invertSelection()`. Version 2                 |
+| 95 | deselect         |                                                                        | `deselectAll()`. Version 2                     |
+
+Selection modes (ops 90-92) are `CPArtwork.SELECTION_MODE_*`: 0 replace, 1 add, 2 subtract, 3 intersect. A `selection`
+field is:
+
+```
+u8      kind: 0 = nothing selected, 1 = rectangle, 2 = mask
+rect    the rectangle, or the bounds of the mask (all zero for none)
+        for a mask: a greyscale PNG of the mask within those bounds (blobs)
+```
 
 Tool settings (opcode 10): field 0 is the foreground color as `u24` RGB; every other field's value is a `num` (booleans
 are 0 or 1). Fields 2 and up set the `CPBrushInfo` property of the same name:

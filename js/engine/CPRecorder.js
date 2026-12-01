@@ -26,7 +26,8 @@ import {ByteWriter} from "../util/CPByteStream.js";
 import {encodePNG} from "../util/CPPNG.js";
 import {
     OP, BRUSH_FIELDS, COORD_SCALE,
-    START_BLANK, START_CONTINUE, START_CONTINUE_FLAT, START_REFERENCE, START_SNAPSHOT, SOURCE_PNG,
+    START_BLANK, START_CONTINUE, START_CONTINUE_FLAT, START_REFERENCE, START_SNAPSHOT, SOURCE_PNG, FORMAT_VERSION,
+    SELECTION_MASK,
     CHUNK_HEADER, CHUNK_SESSION, ENGINE_REVISION, CHUNK_SNAPSHOT, CHUNK_EVENTS, CHUNK_SESSION_END, CHUNK_END, MAGIC,
     EventChunkWriter, writeChunk, finishRecording, parseRecording, encodeHeader, encodeSessionStart, encodeSessionEnd,
     getLayerTable, layerList, forEachLayer, hashLayers, hashComposite, hashImage, rotateRGBA
@@ -61,7 +62,10 @@ const
         invert: OP.INVERT,
         undo: OP.UNDO,
         redo: OP.REDO,
-        clearHistory: OP.CLEAR_HISTORY
+        clearHistory: OP.CLEAR_HISTORY,
+        selectAll: OP.SELECT_ALL,
+        invertSelection: OP.INVERT_SELECTION,
+        deselectAll: OP.DESELECT
     };
 
 function now() {
@@ -70,6 +74,18 @@ function now() {
 
 function rectOf(rect) {
     return {left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom};
+}
+
+/**
+ * @param {CPSelectionState} state - From CPArtwork.getSelectionState()
+ * @returns {RecordedSelection}
+ */
+function recordedSelection(state) {
+    return {
+        kind: state.kind,
+        rect: rectOf(state.rect),
+        png: state.kind === SELECTION_MASK ? encodePNG(state.mask.width, state.mask.height, state.mask.data, 1) : null
+    };
 }
 
 function isBlankDocument(artwork) {
@@ -166,6 +182,11 @@ export default function CPRecorder(artwork, options) {
         toolTexture,
         knownClip = artwork.getClipboard(),
         pendingTransform = false,
+        /**
+         * The last free transform recorded, {undo, damaged}: a transform the editor resumes and finishes again
+         * (transformAffineBegin() right after it) replaces it, as one undo step.
+         */
+        lastTransform = null,
 
         /**
          * Cancels the checkpoint waiting for the editor to be idle (options.idle)
@@ -372,8 +393,16 @@ export default function CPRecorder(artwork, options) {
         // A CPActionAffineTransformSelection: record the pixels it produced
         let
             bounds = artwork.getBounds(),
+            // A resumed transform is added to the history again: it replaces the one recorded before
+            amend = !!lastTransform && lastTransform.undo === undo,
             damaged = undo.srcRect.getUnion(undo.dstRect).getIntersection(bounds),
             changes = [];
+
+        if (amend) {
+            // The replay undoes the previous result, so this one must cover its area too
+            damaged = damaged.getUnion(lastTransform.damaged);
+        }
+        lastTransform = {undo: undo, damaged: damaged.clone()};
 
         if (!damaged.isEmpty()) {
             for (let info of undo.movingLayers) {
@@ -398,8 +427,9 @@ export default function CPRecorder(artwork, options) {
         }
 
         emit({
-            op: OP.TRANSFORM,
-            selection: rectOf(artwork.getSelection()),
+            op: OP.TRANSFORM_2,
+            amend: amend,
+            selection: recordedSelection(artwork.getSelectionState()),
             layer: idOf(undo.layer),
             mask: !!undo.fromMaskMode,
             changes: changes
@@ -532,14 +562,63 @@ export default function CPRecorder(artwork, options) {
             return original(radiusX | 0, radiusY | 0, iterations | 0);
         },
 
-        rectangleSelection(original, rect) {
-            emit({op: OP.RECT_SELECTION, rect: rectOf(rect)});
+        rectangleSelection(original, rect, mode, feather) {
+            mode = mode || 0;
+            feather = +feather || 0;
+            emit({op: OP.SELECT, mode: mode, feather: feather, rect: rectOf(rect)});
+            return original(rect, mode, feather);
+        },
+
+        lassoSelection(original, points, mode, feather, antialias) {
+            mode = mode || 0;
+            feather = +feather || 0;
+            antialias = antialias !== false;
+
+            // As stroke points, rounded to what the recording stores before they reach the engine
+            let
+                quantized = points.map(point => ({
+                    x: Math.round(point.x * COORD_SCALE) || 0,
+                    y: Math.round(point.y * COORD_SCALE) || 0
+                }));
+
+            emit({op: OP.LASSO, mode: mode, feather: feather, antialias: antialias, points: quantized});
+            return original(quantized.map(q => ({x: q.x / COORD_SCALE, y: q.y / COORD_SCALE})), mode, feather, antialias);
+        },
+
+        magicWandSelection(original, x, y, mode, options) {
+            options = options || {};
+
+            let
+                event = {
+                    op: OP.MAGIC_WAND,
+                    x: Math.floor(x) || 0,
+                    y: Math.floor(y) || 0,
+                    mode: mode || 0,
+                    tolerance: options.tolerance === undefined ? 32 : +options.tolerance,
+                    contiguous: options.contiguous !== false,
+                    sampleAllLayers: !!options.sampleAllLayers,
+                    antialias: !!options.antialias,
+                    feather: +options.feather || 0
+                };
+
+            emit(event);
+            return original(event.x, event.y, event.mode, {
+                tolerance: event.tolerance, contiguous: event.contiguous, sampleAllLayers: event.sampleAllLayers,
+                antialias: event.antialias, feather: event.feather
+            });
+        },
+
+        _setSelectionRect(original, rect) {
+            emit({op: OP.SET_SELECTION, rect: rectOf(rect)});
             return original(rect);
         },
 
-        setSelection(original, rect) {
-            emit({op: OP.SET_SELECTION, rect: rectOf(rect)});
-            return original(rect);
+        setSelectionState(original, state) {
+            let
+                result = original(state);
+
+            emit({op: OP.SET_SELECTION_STATE, selection: recordedSelection(artwork.getSelectionState())});
+            return result;
         },
 
         emptySelection(original) {
@@ -740,7 +819,7 @@ export default function CPRecorder(artwork, options) {
 
         let
             layers = layerList(artwork),
-            selection = artwork.getSelection();
+            selection = artwork.getSelectionRect();
 
         start = {
             index: sessionIndex,
@@ -755,8 +834,10 @@ export default function CPRecorder(artwork, options) {
             layers: getLayerTable(artwork),
             activeLayer: Math.max(0, layers.indexOf(artwork.getActiveLayer())),
             editingMask: artwork.isEditingMask(),
+            // (The bounds of a selection mask: the mask follows as the first event)
             selection: rectOf(selection),
-            engine: ENGINE_REVISION
+            engine: ENGINE_REVISION,
+            eventsVersion: FORMAT_VERSION
         };
     }
 
@@ -789,6 +870,16 @@ export default function CPRecorder(artwork, options) {
 
     // The replay can't undo past the start of the session, so neither can the editor
     artwork.clearHistory();
+
+    {
+        let
+            selection = artwork.getSelectionState();
+
+        if (selection.kind === SELECTION_MASK) {
+            // The session start only has room for a rectangle
+            emit({op: OP.SET_SELECTION_STATE, selection: recordedSelection(selection)});
+        }
+    }
 
     // == Wrapping =====================================================================================================
 

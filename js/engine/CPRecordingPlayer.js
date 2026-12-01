@@ -32,7 +32,7 @@ import CPRect from "../util/CPRect.js";
 import {decodePNG} from "../util/CPPNG.js";
 import {
     OP, TOOL_COLOR, TOOL_SAMPLE_ALL_LAYERS, BRUSH_FIELDS, COORD_SCALE,
-    START_BLANK, START_CONTINUE, START_CONTINUE_FLAT, START_REFERENCE, START_SNAPSHOT, SOURCE_CHI,
+    START_BLANK, START_CONTINUE, START_CONTINUE_FLAT, START_REFERENCE, START_SNAPSHOT, SOURCE_CHI, SELECTION_MASK,
     parseRecording, inflateEvents, decodeEventTimes, decodeEvents, decodeSnapshot, layerBitmaps, buildLayersFromTable, applyLayerTableEntry,
     layerTableMatches, layerList, forEachLayer, hashLayers, hashComposite, rotateRGBA, getLayerTable
 } from "./CPRecordingFormat.js";
@@ -42,6 +42,28 @@ const
 
 function toCPRect(rect) {
     return new CPRect(rect.left, rect.top, rect.right, rect.bottom);
+}
+
+/**
+ * @param {RecordedSelection} selection - As decodeEvents() gives it
+ * @returns {CPSelectionState} For CPArtwork.setSelectionState()
+ */
+function selectionStateOf(selection) {
+    let
+        rect = toCPRect(selection.rect),
+        mask = null;
+
+    if (selection.kind === SELECTION_MASK) {
+        let
+            image = decodePNG(selection.png);
+
+        if (image.channels !== 1 || image.width !== rect.getWidth() || image.height !== rect.getHeight()) {
+            throw new Error("Bad selection mask");
+        }
+        mask = greyBmpFromData(image.width, image.height, image.data);
+    }
+
+    return {kind: selection.kind, rect: rect, mask: mask};
 }
 
 function colorBmpFromRGBA(width, height, data) {
@@ -526,13 +548,14 @@ export default function CPRecordingPlayer(bytes, options) {
         setArtwork(artwork);
 
         if (start.selection.right > start.selection.left && start.selection.bottom > start.selection.top) {
-            artwork.setSelection(toCPRect(start.selection));
+            artwork.setSelectionState(toCPRect(start.selection));
         } else {
             artwork.emptySelection();
         }
         artwork.clearHistory();
         // Replay as the engine that made the recording behaved
         artwork.setLegacyCutUndo((start.engine || 0) < 1);
+        artwork.setLegacySelections((start.engine || 0) < 2);
         artwork.setClipboard(null);
         artwork.setBrushTexture(null);
         restored = null;
@@ -704,7 +727,32 @@ export default function CPRecordingPlayer(bytes, options) {
                 artwork.rectangleSelection(toCPRect(event.rect));
                 break;
             case OP.SET_SELECTION:
-                artwork.setSelection(toCPRect(event.rect));
+                artwork._setSelectionRect(toCPRect(event.rect));
+                break;
+            case OP.SET_SELECTION_STATE:
+                artwork.setSelectionState(selectionStateOf(event.selection));
+                break;
+            case OP.SELECT:
+                artwork.rectangleSelection(toCPRect(event.rect), event.mode, event.feather);
+                break;
+            case OP.LASSO:
+                artwork.lassoSelection(event.points.map(point => ({x: point.x / COORD_SCALE, y: point.y / COORD_SCALE})),
+                    event.mode, event.feather, event.antialias);
+                break;
+            case OP.MAGIC_WAND:
+                artwork.magicWandSelection(event.x, event.y, event.mode, {
+                    tolerance: event.tolerance, contiguous: event.contiguous, sampleAllLayers: event.sampleAllLayers,
+                    antialias: event.antialias, feather: event.feather
+                });
+                break;
+            case OP.SELECT_ALL:
+                artwork.selectAll();
+                break;
+            case OP.INVERT_SELECTION:
+                artwork.invertSelection();
+                break;
+            case OP.DESELECT:
+                artwork.deselectAll();
                 break;
             case OP.MOVE:
                 artwork.move(event.dx, event.dy, event.copy);
@@ -725,6 +773,7 @@ export default function CPRecordingPlayer(bytes, options) {
                 artwork.pasteClipboard();
                 break;
             case OP.TRANSFORM:
+            case OP.TRANSFORM_2:
                 artwork.applyRecordedChange(
                     event.changes.map(change => ({
                         layer: layer(change.layer),
@@ -732,9 +781,10 @@ export default function CPRecordingPlayer(bytes, options) {
                         image: change.image ? decodeColorPNG(change.image) : null,
                         mask: change.mask ? decodeGreyPNG(change.mask) : null
                     })),
-                    toCPRect(event.selection),
+                    event.op === OP.TRANSFORM ? toCPRect(event.selection) : selectionStateOf(event.selection),
                     layer(event.layer),
-                    event.mask
+                    event.mask,
+                    !!event.amend
                 );
                 break;
 
@@ -969,7 +1019,7 @@ export default function CPRecordingPlayer(bytes, options) {
                 nextId: nextId,
                 activeLayer: layers.indexOf(artwork.getActiveLayer()),
                 editingMask: artwork.isEditingMask(),
-                selection: artwork.getSelection(),
+                selection: artwork.getSelectionState(),
                 clipboard: artwork.getClipboard(),
                 texture: artwork.getBrushTexture(),
                 color: artwork.getForegroundColor(),
@@ -1057,13 +1107,14 @@ export default function CPRecordingPlayer(bytes, options) {
             layers = layerList(artwork);
 
         artwork.setActiveLayer(layers[keyframe.activeLayer] || layers[0], keyframe.editingMask);
-        artwork.setSelection(keyframe.selection);
+        artwork.setSelectionState(keyframe.selection);
         artwork.setClipboard(keyframe.clipboard);
         artwork.setBrushTexture(keyframe.texture);
         artwork.setForegroundColor(keyframe.color);
         artwork.setSampleAllLayers(keyframe.sampleAllLayers);
         artwork.clearHistory();
         artwork.setLegacyCutUndo((keyframe.session.start.engine || 0) < 1);
+        artwork.setLegacySelections((keyframe.session.start.engine || 0) < 2);
 
         brush = keyframe.brush.clone();
 
