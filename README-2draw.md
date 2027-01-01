@@ -3,7 +3,7 @@
 This branch (`2draw`) is a fork of [ChickenPaint](https://github.com/thenickdude/chickenpaint) by Nicholas Sherlock
 (GPL-3.0-or-later, see `LICENSE`), used as the ChickenPaint applet on [2draw.net](https://2draw.net/).
 It is based on ChickenPaint 2.1 (with non-rectangular selections: lasso, magic wand, feathering, selection modes and
-select invert).
+select invert), merged up to upstream 6f47d2b (2026-12-02).
 
 ## Build
 
